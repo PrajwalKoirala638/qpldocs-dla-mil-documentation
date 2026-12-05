@@ -117,9 +117,6 @@
 # Ignore generated traces
 **/traces/
 
-# Ignore downloaded browser files
-**/downloads/
-
 # Ignore browser profiles and sessions
 **/browser-data/
 **/user-data/
