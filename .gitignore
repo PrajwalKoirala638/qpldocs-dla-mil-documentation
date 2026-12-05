@@ -1,229 +1,379 @@
-# Lock
-*.lock
+# ============================================================
+# GLOBAL LOCK FILES
+# ============================================================
 
-# Database
-*.sqlite
-*.sqlite-journal
+# Ignore all lock files anywhere in the repository
+**/*.lock
 
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[codz]
-*$py.class
 
-# C extensions
-*.so
+# ============================================================
+# DATABASES
+# ============================================================
 
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+# Ignore all SQLite database files
+**/*.sqlite
+**/*.sqlite3
 
-# PyInstaller
-#   Usually these files are written by a python script from a template
-#   before PyInstaller builds the exe, so as to inject date/other infos into it.
-*.manifest
-*.spec
+# Ignore all SQLite journal files
+**/*.sqlite-journal
+**/*.sqlite3-journal
 
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
+# Ignore all generic database files
+**/*.db
+**/*.db-journal
 
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py.cover
-*.lcov
-.hypothesis/
-.pytest_cache/
-cover/
 
-# Translations
-*.mo
-*.pot
+# ============================================================
+# PYTHON BYTECODE AND CACHE
+# ============================================================
 
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
+# Ignore Python cache directories
+**/__pycache__/
 
-# Flask stuff:
-instance/
-.webassets-cache
+# Ignore compiled Python files
+**/*.py[cod]
 
-# Scrapy stuff:
-.scrapy
+# Ignore compiled Python class files
+**/*$py.class
 
-# Sphinx documentation
-docs/_build/
+# Ignore native Python extensions
+**/*.so
 
-# PyBuilder
-.pybuilder/
-target/
 
-# Jupyter Notebook
-.ipynb_checkpoints
+# ============================================================
+# PYTHON VIRTUAL ENVIRONMENTS
+# ============================================================
 
-# IPython
-profile_default/
-ipython_config.py
+# Ignore all Python virtual environments
+**/.venv/
+**/venv/
+**/env/
+**/ENV/
+**/venv.bak/
+**/env.bak/
 
-# pyenv
-#   For a library or package, you might want to ignore these files since the code is
-#   intended to run in multiple environments; otherwise, check them in:
-.python-version
+# Ignore Conda metadata
+**/conda-meta/
 
-# pipenv
-#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if having platform-specific dependencies or dependencies
-#   having no cross-platform support, pipenv may install dependencies that don't work, or not
-#   install all needed dependencies.
-Pipfile.lock
+# Ignore local Python packages
+**/__pypackages__/
 
-# uv
-#   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-uv.lock
 
-# poetry
-#   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-#   https://python-poetry.org/docs/basic-usage/#commit-your-poetrylock-file-to-version-control
-poetry.lock
-poetry.toml
+# ============================================================
+# ENVIRONMENT VARIABLES AND SECRETS
+# ============================================================
 
-# pdm
-#   Similar to Pipfile.lock, it is generally recommended to include pdm.lock in version control.
-#   pdm recommends including project-wide configuration in pdm.toml, but excluding .pdm-python.
-#   https://pdm-project.org/en/latest/usage/project/#working-with-version-control
-pdm.lock
-pdm.toml
-.pdm-python
-.pdm-build/
+# Ignore environment files
+**/.env
+**/.env.*
 
-# pixi
-#   Similar to Pipfile.lock, it is generally recommended to include pixi.lock in version control.
-# pixi.lock
-#   Pixi creates a virtual environment in the .pixi directory, just like venv module creates one
-#   in the .venv directory. It is recommended not to include this directory in version control.
-.pixi/*
-!.pixi/config.toml
+# Ignore environment configuration
+**/.envrc
 
-# PEP 582; used by e.g. github.com/David-OConnor/pyflow and github.com/pdm-project/pdm
-__pypackages__/
+# Ignore credentials and secrets
+**/credentials.json
+**/secrets.json
+**/service-account*.json
 
-# Celery stuff
-celerybeat-schedule*
-celerybeat.pid
+# Ignore private keys and certificates
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
 
-# Redis
-*.rdb
-*.aof
-*.pid
+# Ignore PyPI credentials
+**/.pypirc
 
-# RabbitMQ
-mnesia/
-rabbitmq/
-rabbitmq-data/
 
-# ActiveMQ
-activemq-data/
+# ============================================================
+# PLAYWRIGHT AND BROWSER AUTOMATION
+# ============================================================
 
-# SageMath parsed files
-*.sage.py
+# Ignore Playwright browser installations
+**/ms-playwright/
 
-# Environments
-.env
-.envrc
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
+# Ignore Playwright browser caches
+**/playwright/.cache/
 
-# Conda environments
-conda-meta/
+# Ignore browser authentication directories
+**/.auth/
 
-# Spyder project settings
-.spyderproject
-.spyproject
+# Ignore browser authentication state files
+**/storage_state.json
+**/storage-state.json
 
-# Rope project settings
-.ropeproject
+# Ignore Playwright test results and reports
+**/test-results/
+**/playwright-report/
+**/blob-report/
 
-# mkdocs/Zensical documentation
-/site
+# Ignore generated screenshots
+**/screenshots/
 
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
+# Ignore generated videos
+**/videos/
 
-# Pyre type checker
-.pyre/
+# Ignore generated traces
+**/traces/
 
-# pytype static type analyzer
-.pytype/
+# Ignore browser profiles and sessions
+**/browser-data/
+**/user-data/
+**/browser-sessions/
 
-# Cython debug symbols
-cython_debug/
 
-# PyCharm
-#   JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#   be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#   and can be added to the global gitignore or merged into this file.  For a more nuclear
-#   option (not recommended) you can uncomment the following to ignore the entire idea folder.
-.idea/
+# ============================================================
+# PYTEST AND TESTING
+# ============================================================
 
-# Abstra
-#   Abstra is an AI-powered process automation framework.
-#   Ignore directories containing user credentials, local state, and settings.
-#   Learn more at https://abstra.io/docs
-.abstra/
+# Ignore pytest caches
+**/.pytest_cache/
+**/.pytest_tmp/
+**/.hypothesis/
 
-# Visual Studio Code
-#   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
-#   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#   and can be added to the global gitignore or merged into this file. However, if you prefer, you
-#   could uncomment the following to ignore the entire vscode folder
-.vscode/
-# Temporary file for partial code execution
-tempCodeRunnerFile.py
+# Ignore test report files
+**/nosetests.xml
+**/*junit*.xml
+**/*test-results*.xml
 
-# Ruff stuff:
-.ruff_cache/
+# Ignore coverage data and reports
+**/.coverage
+**/.coverage.*
+**/coverage.xml
+**/htmlcov/
+**/cover/
 
-# PyPI configuration file
-.pypirc
+# Ignore Allure results and reports
+**/allure-results/
+**/allure-report/
 
-# Marimo
-marimo/_static/
-marimo/_lsp/
-__marimo__/
+# Ignore testing environments
+**/.tox/
+**/.nox/
 
-# Streamlit
-.streamlit/secrets.toml
+
+# ============================================================
+# PYTHON BUILD AND DISTRIBUTION
+# ============================================================
+
+# Ignore build output directories
+**/build/
+**/dist/
+**/develop-eggs/
+**/eggs/
+**/.eggs/
+**/wheels/
+**/sdist/
+
+# Ignore Python package metadata
+**/*.egg-info/
+**/*.egg
+**/*.whl
+
+# Ignore packaging manifests
+**/MANIFEST
+**/*.manifest
+**/*.spec
+**/.installed.cfg
+
+
+# ============================================================
+# PYTHON PACKAGE MANAGERS
+# ============================================================
+
+# Ignore PDM build directories
+**/.pdm-build/
+
+# Ignore PDM interpreter configuration
+**/.pdm-python
+
+# Ignore Poetry local configuration
+**/poetry.toml
+
+# Ignore Pixi environments
+**/.pixi/
+
+# Keep Pixi project configuration
+!**/.pixi/config.toml
+
+
+# ============================================================
+# LINTING AND STATIC ANALYSIS
+# ============================================================
+
+# Ignore Ruff cache
+**/.ruff_cache/
+
+# Ignore mypy cache
+**/.mypy_cache/
+
+# Ignore Pyre cache
+**/.pyre/
+
+# Ignore pytype cache
+**/.pytype/
+
+# Ignore PyBuilder cache
+**/.pybuilder/
+
+# Ignore Rope project data
+**/.ropeproject/
+
+# Ignore mypy daemon configuration
+**/.dmypy.json
+**/dmypy.json
+
+# Ignore Cython debugging data
+**/cython_debug/
+
+
+# ============================================================
+# LOGS AND TEMPORARY FILES
+# ============================================================
+
+# Ignore all log files
+**/*.log
+
+# Ignore temporary files
+**/*.tmp
+**/*.temp
+
+# Ignore editor swap files
+**/*.swp
+**/*.swo
+
+# Ignore backup files
+**/*.bak
+**/*.old
+**/*.orig
+
+# Ignore editor backup files
+**/*~
+
+# Ignore temporary Python execution files
+**/tempCodeRunnerFile.py
+
+# Ignore pip installation logs
+**/pip-log.txt
+**/pip-delete-this-directory.txt
+
+# Ignore generic cache directories
+**/.cache/
+
+
+# ============================================================
+# FRAMEWORK-SPECIFIC FILES
+# ============================================================
+
+# Ignore Django local settings
+**/local_settings.py
+
+# Ignore Flask instance data
+**/instance/
+**/.webassets-cache/
+
+# Ignore Scrapy data
+**/.scrapy/
+
+# Ignore Celery schedule files
+**/celerybeat-schedule*
+
+# Ignore Celery process ID files
+**/celerybeat.pid
+
+# Ignore RabbitMQ data
+**/mnesia/
+**/rabbitmq/
+**/rabbitmq-data/
+
+# Ignore ActiveMQ data
+**/activemq-data/
+
+
+# ============================================================
+# JUPYTER AND IPYTHON
+# ============================================================
+
+# Ignore Jupyter checkpoints
+**/.ipynb_checkpoints/
+
+# Ignore IPython profiles
+**/profile_default/
+
+# Ignore IPython configuration
+**/ipython_config.py
+
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+# Ignore generated Sphinx documentation
+**/docs/_build/
+
+# Ignore generated MkDocs and Zensical websites
+**/site/
+
+
+# ============================================================
+# IDE AND EDITOR CONFIGURATION
+# ============================================================
+
+# Ignore JetBrains configuration
+**/.idea/
+
+# Ignore VS Code configuration
+**/.vscode/
+
+# Ignore Spyder configuration
+**/.spyderproject
+**/.spyproject/
+
+
+# ============================================================
+# PYTHON DEVELOPMENT TOOLS
+# ============================================================
+
+# Ignore pyenv configuration
+**/.python-version
+
+# Ignore Marimo generated files
+**/__marimo__/
+**/marimo/_static/
+**/marimo/_lsp/
+
+# Ignore Streamlit secrets
+**/.streamlit/secrets.toml
+
+# Ignore Abstra local state
+**/.abstra/
+
+
+# ============================================================
+# OPERATING SYSTEM FILES
+# ============================================================
+
+# Ignore macOS metadata
+**/.DS_Store
+**/._*
+
+# Ignore Windows metadata
+**/Thumbs.db
+**/Desktop.ini
+
+# Ignore Linux file manager metadata
+**/.directory
+
+
+# ============================================================
+# RUNTIME FILES
+# ============================================================
+
+# Ignore process ID files
+**/*.pid
+
+# Ignore runtime socket files
+**/*.sock
+
+# Ignore runtime directories
+**/run/
