@@ -25,6 +25,9 @@ Execution and caching rules:
 11. After the CAGE code reports, every distinct NSN parsed from the Manufacturer_Designation_by_CAGE_Code_*.xlsx files
     is stored in the SQLite table nsn_numbers, and the 'Government Designation by NSN' report is exported
     (Excel and PDF) for each NSN in that list, one at a time, until the whole list is done.
+12. After the NSN reports, every unique Government Designation from the same files is stored in the SQLite table
+    government_designations, and the 'Manufacturers by Govt Designation' report is exported (Excel and PDF) once
+    for each designation, one at a time, with no designation skipped or processed twice.
 """
 
 from collections.abc import (
@@ -145,6 +148,7 @@ SUPPLIER_REPORT_LABEL = (
 )
 CAGE_REPORT_LABEL = "Manufacturer Designation by CAGE Code"  # Human-readable label for the Stage 3 report
 NSN_REPORT_LABEL = "Government Designation by NSN"  # Human-readable label for the Stage 4 report (also its file name prefix)
+DESIGNATION_REPORT_LABEL = "Manufacturers by Govt Designation"  # Human-readable label for the Stage 5 report (also its file name prefix)
 
 PUBLISHED_STAGE = "Published QPL"  # Progress and database stage name for Stage 1
 SUPPLIER_STAGE = (
@@ -152,11 +156,15 @@ SUPPLIER_STAGE = (
 )
 CAGE_STAGE = "CAGE code reports"  # Progress and database stage name for Stage 3
 NSN_STAGE = "NSN reports"  # Progress and database stage name for Stage 4
+DESIGNATION_STAGE = (
+    "Govt designation reports"  # Progress and database stage name for Stage 5
+)
 PROGRESS_STAGE_NAMES = (
     PUBLISHED_STAGE,
     SUPPLIER_STAGE,
     CAGE_STAGE,
     NSN_STAGE,
+    DESIGNATION_STAGE,
 )  # Ordered tuple of all workflow stage names
 
 RUN_LOCK_NAME = "qpl_exporter_run"  # Name of the single run lock row stored in the SQLite run_lock table
@@ -486,7 +494,8 @@ def is_cage_report_stem_match(
         SUPPLIER_REPORT_LABEL,
         PUBLISHED_REPORT_LABEL,
         NSN_REPORT_LABEL,
-    ):  # Exclude Stage 1, 2, and 4 file names
+        DESIGNATION_REPORT_LABEL,
+    ):  # Exclude Stage 1, 2, 4, and 5 file names
         if upper_case_stem.startswith(
             sanitize_filename_segment(other_report_label).upper()
         ):  # Stem starts like another report
@@ -705,6 +714,13 @@ DATABASE_SCHEMA_STATEMENTS = (  # Every table and index statement of the single 
         first_seen_file TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )""",  # The list of distinct 13-digit NSNs that Stage 4 exports one by one
+    """CREATE TABLE IF NOT EXISTS government_designations (
+        designation_key TEXT PRIMARY KEY,
+        designation TEXT NOT NULL,
+        file_token TEXT NOT NULL,
+        first_seen_file TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",  # The list of unique Government Designations that Stage 5 exports one by one
     "CREATE INDEX IF NOT EXISTS idx_designation_sources_file ON designation_nsn_sources (source_file_path)",  # Fast re-parse cleanup
     "CREATE INDEX IF NOT EXISTS idx_qpl_cage_links_cage ON qpl_cage_links (cage_code)",  # Fast CAGE code lookups
     "CREATE INDEX IF NOT EXISTS idx_item_status_state ON item_status (stage_name, item_status)",  # Fast stage queries
@@ -1894,6 +1910,101 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         )  # Log the read
         return [str(nsn_row["nsn_key"]) for nsn_row in nsn_rows]  # Return a plain list
 
+    @synchronized("state_lock")  # Synchronize the designation list rebuild
+    def rebuild_government_designation_list(
+        self,
+    ) -> int:  # Rebuild the government_designations list from the parsed records
+        """Replace government_designations with every unique designation (first-seen order, original text); return the count."""  # Method docstring
+        if self._closed:  # A closed database cannot answer
+            return 0  # Nothing stored
+        first_seen_rows = self.database_connection.execute(  # The first-seen row of every distinct designation key
+            """
+            SELECT designation_key, government_designation, first_seen_file
+            FROM designation_nsn_records
+            WHERE designation_key <> ''
+              AND rowid IN (SELECT MIN(rowid) FROM designation_nsn_records GROUP BY designation_key)
+            ORDER BY rowid
+            """  # End of the select SQL
+        ).fetchall()  # Fetch the distinct designation rows
+        token_usage_count: dict[str, int] = (
+            {}
+        )  # How many designations share each file name token
+        for (
+            first_seen_row
+        ) in first_seen_rows:  # Count the sanitized, case-insensitive tokens
+            token_text = sanitize_filename_segment(
+                str(first_seen_row["government_designation"])
+            ).upper()  # Token of this designation
+            token_usage_count[token_text] = (
+                token_usage_count.get(token_text, 0) + 1
+            )  # Count it
+        stored_rows: list[tuple[str, str, str, str]] = (
+            []
+        )  # (key, designation, file token, first seen file)
+        for first_seen_row in first_seen_rows:  # Build one stored row per designation
+            designation_text = str(
+                first_seen_row["government_designation"]
+            )  # Original designation text
+            file_token = sanitize_filename_segment(designation_text)  # File name token
+            if (
+                not file_token or token_usage_count[file_token.upper()] > 1
+            ):  # Empty or shared token: make the file name unique
+                file_token = f"{file_token}_{hashlib.sha1(str(first_seen_row['designation_key']).encode('utf-8')).hexdigest()[:8]}".strip(
+                    "_"
+                )  # Add a short hash
+            stored_rows.append(
+                (
+                    str(first_seen_row["designation_key"]),
+                    designation_text,
+                    file_token,
+                    str(first_seen_row["first_seen_file"]),
+                )
+            )  # Keep the row
+        current_timestamp_text = (
+            self.get_current_timestamp_text()
+        )  # Timestamp for the batch
+        with self.database_connection:  # Commit atomically
+            self.database_connection.execute(
+                "DELETE FROM government_designations"
+            )  # Drop the previous list so removed designations disappear
+            self.database_connection.executemany(  # Insert every designation in one batch
+                "INSERT OR REPLACE INTO government_designations (designation_key, designation, file_token, first_seen_file, updated_at) VALUES (?, ?, ?, ?, ?)",  # SQL insert
+                [
+                    (
+                        key_text,
+                        designation_text,
+                        file_token,
+                        first_seen_file,
+                        current_timestamp_text,
+                    )
+                    for key_text, designation_text, file_token, first_seen_file in stored_rows
+                ],  # One tuple per designation
+            )  # End of the batch insert
+        application_logger.debug(
+            "DB write government_designations: %d designation(s) stored.",
+            len(stored_rows),
+        )  # Log the write
+        return len(stored_rows)  # Return the number of stored designations
+
+    @synchronized("state_lock")  # Synchronize the designation list read
+    def get_all_government_designations(
+        self,
+    ) -> list[tuple[str, str]]:  # Read the stored designation list
+        """Return [(designation, file name token)] in first-seen order ([] when none)."""  # Method docstring
+        if self._closed:  # A closed database cannot answer
+            return []  # Empty list
+        designation_rows = self.database_connection.execute(
+            "SELECT designation, file_token FROM government_designations ORDER BY rowid"
+        ).fetchall()  # Read all designations
+        application_logger.debug(
+            "DB read government_designations: %d designation(s) found.",
+            len(designation_rows),
+        )  # Log the read
+        return [
+            (str(designation_row["designation"]), str(designation_row["file_token"]))
+            for designation_row in designation_rows
+        ]  # Plain list
+
     @synchronized("state_lock")  # Synchronize the CAGE and QPL export check
     def has_cage_qpl_in_db(
         self, target_cage_code: str, qpl_option_label: str
@@ -2276,6 +2387,9 @@ class AutomationSettings:  # Central configuration object passed through the wor
     nsn_report_option_label: (
         str  # Visible dropdown text of the Government Designation by NSN report
     )
+    designation_report_option_label: (
+        str  # Visible dropdown text of the Manufacturers by Govt Designation report
+    )
     cage_label_pattern: str  # Regex matching CAGE code label cells in Excel
     record_count_label_pattern: (
         str  # Regex matching Total Record Count label cells in Excel
@@ -2344,6 +2458,7 @@ def build_automation_settings() -> AutomationSettings:  # Construct the default 
         qpl_header_pattern=r"QPL\s*(number|no\.?|num|#)?\s*:?",  # Header regex of the QPL column
         cage_report_option_value="ReportMfgPartsByCageCode.rdlc",  # Option value of the CAGE report
         nsn_report_option_label=NSN_REPORT_LABEL,  # Visible dropdown text of the NSN report (its internal value is not needed)
+        designation_report_option_label=DESIGNATION_REPORT_LABEL,  # Visible dropdown text of the designation report
         cage_label_pattern=r"(CAGE|Cage)\s*code\s*:?",  # Cell label regex of the CAGE code
         record_count_label_pattern=r"Total\s+Record\s+Count\s*:?",  # Cell label regex of the record count
         cage_code_pattern=r"[A-Z0-9]{5}",  # 5-character alphanumeric CAGE format
@@ -3228,6 +3343,13 @@ def extract_designations_and_nsns(
     )  # Refresh the NSN list that Stage 4 exports
     application_logger.info(
         "NSN list in SQLite: %d distinct NSN(s).", nsn_count
+    )  # Log the list size
+    designation_count = (
+        sqlite_state_store.rebuild_government_designation_list()
+    )  # Refresh the designation list that Stage 5 exports
+    application_logger.info(
+        "Government designation list in SQLite: %d unique designation(s).",
+        designation_count,
     )  # Log the list size
     return len(files_to_parse), total_entries  # Files parsed and entries stored
 
@@ -5097,14 +5219,17 @@ def select_report_option_by_label(
     return selected_text  # Return the selected option text
 
 
-def submit_nsn_criteria_and_continue(
-    browser_page: Page, nsn_value: str, settings: AutomationSettings
-) -> None:  # Enter the NSN
-    """Type nsn_value into the criteria box and click Next Step when the page has that button."""  # Function docstring
+def submit_report_criteria_and_continue(
+    browser_page: Page,
+    criteria_value: str,
+    field_description: str,
+    settings: AutomationSettings,
+) -> None:  # Enter the criteria
+    """Type criteria_value into the report's criteria box and click Next Step when the page has that button."""  # Function docstring
     try:  # Prefer the same criteria box the other reports use
         search_input_locator = wait_for_element_visible(
             browser_page.locator(f"#{SEARCH_BOX_ELEMENT_ID}"),
-            "NSN search box (txtCriteria)",
+            f"{field_description} search box (txtCriteria)",
             settings.export_menu_attempt_timeout_milliseconds,
         )  # Wait for txtCriteria
     except ReportAutomationError:  # This report may name its box differently
@@ -5113,11 +5238,13 @@ def submit_nsn_criteria_and_continue(
         )  # Log the fallback
         search_input_locator = wait_for_element_visible(
             browser_page.locator("input[type='text']"),
-            "NSN search box (first text box)",
+            f"{field_description} search box (first text box)",
             settings.element_timeout_milliseconds,
         )  # Wait for any text box
-    application_logger.debug("Submitting NSN %r.", nsn_value)  # Log the NSN
-    search_input_locator.fill(nsn_value)  # Enter the NSN
+    application_logger.debug(
+        "Submitting %s %r.", field_description, criteria_value
+    )  # Log the criteria
+    search_input_locator.fill(criteria_value)  # Enter the criteria
     next_step_locator = (
         browser_page.locator(f"#{NEXT_STEP_BUTTON_ELEMENT_ID}")
         .or_(
@@ -5787,8 +5914,8 @@ def export_nsn_report_for_nsn(
         select_report_option_by_label(
             browser_page, settings.nsn_report_option_label, settings
         )  # Select Government Designation by NSN
-        submit_nsn_criteria_and_continue(
-            browser_page, target_nsn, settings
+        submit_report_criteria_and_continue(
+            browser_page, target_nsn, "NSN", settings
         )  # Enter the NSN
         trigger_and_wait_for_report_render(
             browser_page, settings
@@ -5798,6 +5925,52 @@ def export_nsn_report_for_nsn(
         )  # Export Excel and PDF
         return nsn_excel_path  # Return the path of the validated Excel file
     finally:  # Always close Chromium immediately after this NSN
+        close_browser_when_not_needed(browser_session)  # Shut down the browser
+
+
+def export_designation_report_for_designation(
+    browser_session: ManagedBrowserSession,
+    settings: AutomationSettings,
+    target_designation: str,
+    file_token: str,
+) -> Path:  # Stage 5 export
+    """Export 'Manufacturers by Govt Designation' for one designation only if not in the DB or valid locally; close the browser when done."""  # Function docstring
+    designation_base_name = build_export_base_name(
+        DESIGNATION_REPORT_LABEL, settings.date_stamp, file_token
+    )  # Deterministic file name stem
+    designation_excel_path = build_export_file_path(
+        settings, designation_base_name, EXCEL_EXPORT_FORMAT
+    )  # Expected Excel path
+    if are_all_formats_saved(
+        settings, designation_base_name, REQUIRED_FORMATS_TO_SKIP_SERVER
+    ):  # DB first, then local disk
+        close_browser_when_not_needed(browser_session)  # Close the browser if open
+        return designation_excel_path  # Return the existing Excel path
+    try:  # Launch Chromium, export the missing formats, and always close the browser at the end
+        ensure_browser_started(browser_session, settings)  # Start Chromium on demand
+        browser_page, browser_context, single_tab_guard = require_open_session(
+            browser_session
+        )  # Unpack the handles
+        navigate_to_dla_home_page(browser_page, settings)  # Load the DLA home page
+        open_dla_reports_page(browser_page, settings)  # Open the Reports tab
+        select_report_option_by_label(
+            browser_page, settings.designation_report_option_label, settings
+        )  # Select Manufacturers by Govt Designation
+        submit_report_criteria_and_continue(
+            browser_page, target_designation, "Government Designation", settings
+        )  # Enter the designation
+        trigger_and_wait_for_report_render(
+            browser_page, settings
+        )  # Click Show Report and wait
+        export_all_report_formats(
+            browser_page,
+            browser_context,
+            single_tab_guard,
+            settings,
+            designation_base_name,
+        )  # Export Excel and PDF
+        return designation_excel_path  # Return the path of the validated Excel file
+    finally:  # Always close Chromium immediately after this designation
         close_browser_when_not_needed(browser_session)  # Shut down the browser
 
 
@@ -6141,6 +6314,101 @@ def export_all_nsn_reports(
     )  # Run Stage 4 (no workers start when nothing is pending)
 
 
+def export_all_designation_reports(
+    settings: AutomationSettings, designation_entries: list[tuple[str, str]]
+) -> list[str]:  # Stage 5 orchestrator
+    """Export the designation report once per unique designation with the worker pool; return the designations that failed."""  # Function docstring
+    file_token_by_designation = dict(
+        designation_entries
+    )  # Designation text -> file name token (the list is already unique)
+
+    def process_single_designation_item(
+        designation_value: str, worker_slot: WorkerSlot
+    ) -> bool:  # Process one designation item
+        designation_base_name = build_export_base_name(
+            DESIGNATION_REPORT_LABEL,
+            settings.date_stamp,
+            file_token_by_designation[designation_value],
+        )  # Base name
+        return process_workflow_item(
+            DESIGNATION_STAGE,
+            designation_value,
+            are_all_formats_saved(
+                settings, designation_base_name, REQUIRED_FORMATS_TO_SKIP_SERVER
+            ),
+            lambda: export_designation_report_for_designation(
+                worker_slot.browser_session,
+                settings,
+                designation_value,
+                file_token_by_designation[designation_value],
+            ),
+            worker_slot.browser_session,
+            settings,
+        )  # Run the gatekeeper (DB or disk skip, or a server fetch)
+
+    pending_designations: list[str] = (
+        []
+    )  # Designations the DB cannot confirm as finished
+    for (
+        designation_value,
+        file_token,
+    ) in designation_entries:  # DB-only pass over every designation
+        designation_base_name = build_export_base_name(
+            DESIGNATION_REPORT_LABEL, settings.date_stamp, file_token
+        )  # Deterministic base name
+        if not are_all_formats_recorded_in_db(
+            settings, designation_base_name, REQUIRED_FORMATS_TO_SKIP_SERVER
+        ):  # Not known to the DB
+            pending_designations.append(
+                designation_value
+            )  # Let a worker check the disk or fetch it
+            continue  # Next designation
+        if (
+            sqlite_state_store is not None
+        ):  # Record the data source for this designation
+            sqlite_state_store.record_data_source(
+                DESIGNATION_STAGE,
+                designation_value,
+                "db",
+                "valid Excel already in SQLite",
+            )  # Source = DB
+        progress_tracker.finish_stage_item(
+            DESIGNATION_STAGE, "skipped", item_label=designation_value
+        )  # Count it as skipped
+    application_logger.info(
+        "Stage %r: %d of %d item(s) already complete in DB; %d left for the browser.",
+        DESIGNATION_STAGE,
+        len(designation_entries) - len(pending_designations),
+        len(designation_entries),
+        len(pending_designations),
+    )  # Report how much work the DB already covers
+    failed_designations = run_stage_with_worker_pool(
+        DESIGNATION_STAGE,
+        pending_designations,
+        process_single_designation_item,
+        settings,
+    )  # Run Stage 5
+    missing_designations = [
+        designation_value
+        for designation_value, file_token in designation_entries
+        if not are_all_formats_recorded_in_db(
+            settings,
+            build_export_base_name(
+                DESIGNATION_REPORT_LABEL, settings.date_stamp, file_token
+            ),
+            REQUIRED_FORMATS_TO_SKIP_SERVER,
+        )
+    ]  # Reconciliation: designations in the list that still have no valid export
+    application_logger.info(
+        "Designation reconciliation: %d in list, %d exported, %d without a valid export%s.",
+        len(designation_entries),
+        len(designation_entries) - len(missing_designations),
+        len(missing_designations),
+        f" (first 20: {missing_designations[:20]})" if missing_designations else "",
+    )  # Log the reconciliation
+    return failed_designations  # Return the failed designations
+
+
 # ------------------------------------------------------------------------------
 # Signal handling, workflow orchestration, and the command line entry point
 # ------------------------------------------------------------------------------
@@ -6450,9 +6718,31 @@ def run_export_workflow(
         index_all_xlsx_files_to_sqlite(
             settings
         )  # Index the newly downloaded Stage 4 .xlsx files into SQLite
+
+        designation_entries = (
+            sqlite_state_store.get_all_government_designations()
+            if sqlite_state_store is not None
+            else []
+        )  # Stage 5 input
+        if not designation_entries:  # Nothing to export
+            application_logger.warning(
+                "The government designation list in SQLite is empty; Stage 5 has nothing to export."
+            )  # Warn
+        progress_tracker.set_stage_total(
+            DESIGNATION_STAGE, len(designation_entries)
+        )  # Set the Stage 5 total
+        failed_designation_list = export_all_designation_reports(
+            settings, designation_entries
+        )  # Stage 5: Manufacturers by Govt Designation
+        index_all_xlsx_files_to_sqlite(
+            settings
+        )  # Index the newly downloaded Stage 5 .xlsx files into SQLite
         total_failed_items = (
-            len(failed_qpl_list) + len(failed_cage_list) + len(failed_nsn_list)
-        )  # Sum the failures of Stages 2, 3, and 4
+            len(failed_qpl_list)
+            + len(failed_cage_list)
+            + len(failed_nsn_list)
+            + len(failed_designation_list)
+        )  # Sum the failures of Stages 2, 3, 4, and 5
         workflow_finished_normally = True  # Mark the clean completion
         return total_failed_items  # Return the total failed item count
     except FatalAutomationError:  # Propagate fatal errors directly
