@@ -180,7 +180,7 @@ SQLITE_DATABASE_FILE_NAME = (
 # ==============================================================================
 # USER SETTINGS: edit these two lines, save, then run: python main.py
 RUN_CHROME_HEADLESS = True  # False = a normal Chrome window started minimized; True = headless, no window at all
-MAX_CONCURRENT_WORKERS = 2  # How many Chrome browsers run at once (1 to 10); each uses a lot of RAM, so 1 or 2 is safest
+MAX_CONCURRENT_WORKERS = 10  # How many Chrome browsers run at once (1 to 10); each uses a lot of RAM, so 1 or 2 is safest
 # ==============================================================================
 MAX_FILE_BASE_NAME_LENGTH = (
     150  # Maximum character length of a generated export file name stem
