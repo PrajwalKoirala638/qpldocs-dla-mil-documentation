@@ -28,6 +28,8 @@ Execution and caching rules:
 12. After the NSN reports, every unique Government Designation from the same files is stored in the SQLite table
     government_designations, and the 'Manufacturers by Govt Designation' report is exported (Excel and PDF) once
     for each designation, one at a time, with no designation skipped or processed twice.
+13. Progress is logged as a single line (state, overall percent, per-stage counts, ongoing, failed, elapsed, estimate)
+    after every item, at every stage boundary, and every few seconds from start to finish.
 """
 
 from collections.abc import (
@@ -2120,26 +2122,6 @@ class StageProgress:  # Tracks total, completed, skipped, failed, and ongoing it
             self.total_items - accounted_items, 0
         )  # Clamp the pending count at zero
 
-    @property  # Computed property for the stage status banner
-    def stage_status_label(
-        self,
-    ) -> str:  # Return the status text for the progress table
-        if self.total_items is None:  # The stage is not initialized
-            return "NOT STARTED"  # Status label
-        if self.ongoing_item_labels:  # At least one worker is processing an item
-            return "IN PROGRESS"  # Status label
-        if (
-            self.successful_count + self.failed_count >= self.total_items
-        ):  # Every item is accounted for
-            return (
-                "DONE WITH FAILURES" if self.failed_count else "DONE"
-            )  # Status label reflecting failures
-        if (
-            self.successful_count + self.failed_count == 0
-        ):  # Total known but nothing processed yet
-            return "PENDING"  # Status label
-        return "IN PROGRESS"  # Otherwise the stage is underway
-
 
 class ProgressTracker:  # Thread-safe progress aggregator and console summary printer
     """Maintain progress across all workflow stages and print summaries to the console."""  # Class docstring
@@ -2156,6 +2138,12 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
             time.monotonic()
         )  # Monotonic start timestamp for the estimate
         self.workflow_state = "STARTING"  # Current high-level workflow state text
+        self.report_stop_event: threading.Event | None = (
+            None  # Stops the periodic progress reporter
+        )
+        self.report_thread: threading.Thread | None = (
+            None  # Daemon thread logging the progress line regularly
+        )
 
     @synchronized("progress_lock")  # Synchronize the state update
     def set_workflow_state(
@@ -2253,7 +2241,7 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
     def compute_overall_percent(
         self,
     ) -> float:  # Compute the percentage of known work finished
-        """Return the percentage of known work that is done."""  # Method docstring
+        """Return the percentage of known work that is processed (failed items count as processed)."""  # Method docstring
         known_total_items = sum(
             stage_entry.total_items
             for stage_entry in self.stage_progress_map.values()
@@ -2262,9 +2250,9 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
         if known_total_items == 0:  # Avoid division by zero
             return 0.0  # Zero percent
         finished_items = sum(
-            stage_entry.successful_count
+            stage_entry.successful_count + stage_entry.failed_count
             for stage_entry in self.stage_progress_map.values()
-        )  # Completed plus skipped
+        )  # Processed items, failed ones included
         return 100.0 * finished_items / known_total_items  # Return the percentage
 
     @synchronized("progress_lock")  # Synchronize the estimate
@@ -2287,38 +2275,37 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
             elapsed_seconds / newly_exported_count
         ) * remaining_items_count  # Extrapolate the remaining time
 
-    @synchronized("progress_lock")  # Synchronize the table formatting
-    def render_progress_lines(
+    @synchronized("progress_lock")  # Synchronize the line formatting
+    def render_progress_line(
         self,
-    ) -> list[str]:  # Render console lines summarizing the progress
-        """Return the formatted progress report lines."""  # Method docstring
-        report_lines = [  # Header lines
-            f"PROGRESS REPORT ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}) - state: {self.workflow_state}",  # Timestamped banner
-            f"{'Stage':<26}{'Status':<20}{'Done':>6}{'Skipped':>9}{'Failed':>8}{'Ongoing':>9}{'Pending':>9}{'Total':>7}",  # Column headers
-        ]  # End of the header lines
-        for stage_entry in self.stage_progress_map.values():  # Append one row per stage
+    ) -> str:  # Render the whole progress as one console line
+        """Return one line: state, overall percent, per-stage counts, ongoing and failed items, elapsed time, and the estimate."""  # Method docstring
+        stage_parts: list[str] = []  # One short text per stage
+        for stage_entry in self.stage_progress_map.values():  # Visit every stage
             total_display = (
                 "?" if stage_entry.total_items is None else str(stage_entry.total_items)
-            )  # Total or '?'
-            pending_display = (
-                "?"
-                if stage_entry.pending_count is None
-                else str(stage_entry.pending_count)
-            )  # Pending or '?'
-            report_lines.append(
-                f"{stage_entry.stage_name:<26}{stage_entry.stage_status_label:<20}"
-                f"{stage_entry.completed_count:>6}{stage_entry.skipped_count:>9}{stage_entry.failed_count:>8}"
-                f"{stage_entry.ongoing_count:>9}{pending_display:>9}{total_display:>7}"
-            )  # Append the aligned stage row
+            )  # Total or '?' when unknown
+            failed_suffix = (
+                f" ({stage_entry.failed_count} failed)"
+                if stage_entry.failed_count
+                else ""
+            )  # Failures of this stage
+            stage_parts.append(
+                f"{stage_entry.stage_name} {stage_entry.successful_count + stage_entry.failed_count}/{total_display}{failed_suffix}"
+            )  # Stage text (processed items)
         total_successful = sum(
-            stage_entry.successful_count
+            stage_entry.successful_count + stage_entry.failed_count
             for stage_entry in self.stage_progress_map.values()
-        )  # All finished items
+        )  # All processed items
         total_known = sum(
             stage_entry.total_items
             for stage_entry in self.stage_progress_map.values()
             if stage_entry.total_items is not None
         )  # All known totals
+        total_ongoing = sum(
+            stage_entry.ongoing_count
+            for stage_entry in self.stage_progress_map.values()
+        )  # Items running now
         remaining_seconds = (
             self.estimate_remaining_seconds()
         )  # Estimated remaining seconds
@@ -2327,42 +2314,73 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
             if remaining_seconds is None
             else format_duration_hms(remaining_seconds)
         )  # Estimate text
-        report_lines.append(
-            f"Overall: {total_successful}/{total_known} done ({self.compute_overall_percent():.1f}% of known work), "
-            f"{self.total_failed_count()} failed, elapsed {format_duration_hms(time.monotonic() - self.workflow_start_time)}, "
-            f"est. remaining {remaining_display}"
-        )  # Append the overall summary line
-        for (
-            stage_entry
-        ) in (
-            self.stage_progress_map.values()
-        ):  # Append active and failed item lists when non-empty
-            if stage_entry.ongoing_item_labels:  # List ongoing items for visibility
-                report_lines.append(
-                    f"Ongoing: {stage_entry.stage_name} -> {', '.join(sorted(stage_entry.ongoing_item_labels))}"
-                )  # Ongoing line
-            if stage_entry.failed_item_labels:  # List failed items for visibility
-                report_lines.append(
-                    f"Failed in {stage_entry.stage_name}: {', '.join(stage_entry.failed_item_labels)}"
-                )  # Failed line
-        return report_lines  # Return the rendered lines
+        return (
+            f"PROGRESS [{self.workflow_state}] {self.compute_overall_percent():.1f}% ({total_successful}/{total_known}) | "
+            + ", ".join(stage_parts)
+            + f" | ongoing {total_ongoing}, failed {self.total_failed_count()}"
+            + f" | elapsed {format_duration_hms(time.monotonic() - self.workflow_start_time)}, est. remaining {remaining_display}"
+        )  # The complete progress line
 
-    def publish_progress(
-        self, full_report: bool = True
-    ) -> None:  # Log the full table or a single Overall line
-        """Log either the full progress table or only the Overall summary line."""  # Method docstring
-        report_lines = self.render_progress_lines()  # Render the current lines
-        if full_report:  # Log the full multi-line report
-            for line_text in report_lines:  # Visit each line
-                application_logger.info(line_text)  # Log one line
-        else:  # Log the compact one-line update
-            application_logger.info(
-                next(
-                    line_text
-                    for line_text in report_lines
-                    if line_text.startswith("Overall:")
-                )
-            )  # Log the Overall line
+    def publish_progress(self) -> None:  # Log the one-line progress report
+        """Log the progress as a single line."""  # Method docstring
+        application_logger.info(self.render_progress_line())  # Emit the line
+
+    def start_periodic_reports(
+        self, interval_seconds: float
+    ) -> None:  # Start logging the progress line regularly
+        """Log the progress line now and then every interval_seconds until stop_periodic_reports() is called."""  # Method docstring
+        if self.report_thread is not None:  # Already running
+            return  # Nothing to start
+        self.report_stop_event = threading.Event()  # Event that stops the reporter
+        self.report_thread = threading.Thread(
+            target=self._periodic_report_loop,
+            args=(self.report_stop_event, interval_seconds),
+            name="progress-reporter",
+            daemon=True,
+        )  # Daemon thread so it can never keep the process alive
+        self.report_thread.start()  # Start reporting
+
+    def _periodic_report_loop(
+        self, stop_event: threading.Event, interval_seconds: float
+    ) -> None:  # Reporter thread body
+        """Publish the progress line immediately and then once per interval until stop_event is set."""  # Method docstring
+        self.publish_progress()  # First line right away
+        while not stop_event.wait(interval_seconds):  # Sleep, waking early when stopped
+            try:  # A logging problem must never kill the reporter
+                self.publish_progress()  # Emit the line
+            except Exception as report_error:  # noqa: BLE001 # Keep reporting
+                application_logger.debug(
+                    "Progress report failed: %s", report_error
+                )  # Log the problem
+
+    def stop_periodic_reports(self) -> None:  # Stop the periodic reporter
+        """Stop the periodic progress reporter (safe to call when it is not running)."""  # Method docstring
+        if self.report_stop_event is not None:  # The reporter was started
+            self.report_stop_event.set()  # Wake the reporter thread
+        if self.report_thread is not None:  # Wait for it briefly
+            self.report_thread.join(timeout=5.0)  # Bounded join
+        self.report_stop_event = None  # Forget the event
+        self.report_thread = None  # Forget the thread
+
+    @synchronized("progress_lock")  # Synchronize the failed item summary
+    def log_failed_item_summary(
+        self,
+    ) -> None:  # Log which items failed, once at the end
+        """Log the failed item labels of every stage (at most 50 per stage)."""  # Method docstring
+        for stage_entry in self.stage_progress_map.values():  # Visit every stage
+            if not stage_entry.failed_item_labels:  # Nothing failed here
+                continue  # Next stage
+            shown_labels = stage_entry.failed_item_labels[:50]  # Cap the list length
+            more_suffix = (
+                " ..." if len(stage_entry.failed_item_labels) > 50 else ""
+            )  # Mark a cut list
+            application_logger.warning(
+                "Failed in %s (%d): %s%s",
+                stage_entry.stage_name,
+                len(stage_entry.failed_item_labels),
+                ", ".join(shown_labels),
+                more_suffix,
+            )  # Log the failed labels
 
 
 progress_tracker = ProgressTracker()  # Global ProgressTracker instance
@@ -2437,6 +2455,9 @@ class AutomationSettings:  # Central configuration object passed through the wor
     )
     min_free_disk_megabytes: int  # Minimum required free disk space in megabytes
     console_log_level: str  # Logging verbosity level for the console
+    progress_report_interval_seconds: (
+        int  # Seconds between the periodic one-line progress reports
+    )
     check_pdf_end_marker: bool  # Whether to verify the trailing %%EOF marker in PDFs
     file_load_timeout_seconds: (
         float  # Timeout of local file read and validation operations
@@ -2489,6 +2510,7 @@ def build_automation_settings() -> AutomationSettings:  # Construct the default 
         outage_recovery_confirmations=2,  # 2 consecutive healthy checks required
         min_free_disk_megabytes=500,  # Require at least 500 MB of free space
         console_log_level="DEBUG",  # Everything is logged to the console at DEBUG level
+        progress_report_interval_seconds=10,  # One progress line every 10 seconds
         check_pdf_end_marker=True,  # Verify the %%EOF marker of PDFs
         file_load_timeout_seconds=FILE_LOAD_TIMEOUT_SECONDS,  # Local file load timeout
         file_load_max_attempts=FILE_LOAD_MAX_ATTEMPTS,  # Local file load attempts
@@ -6072,9 +6094,7 @@ def run_stage_with_worker_pool(
                 if not item_succeeded:  # Record failed items
                     with failed_labels_lock:  # Synchronize the append to failed_labels
                         failed_labels.append(item_label)  # Record the failed item
-                progress_tracker.publish_progress(
-                    full_report=False
-                )  # Log a compact Overall progress update
+                progress_tracker.publish_progress()  # Log the one-line progress report
         except (
             BaseException
         ) as worker_error:  # Broadcast any fatal or unhandled worker exception
@@ -6487,13 +6507,25 @@ def execute_automation_with_guards(
         )  # Write 'locked' to SQLite first (raises when a live run holds it)
         lock_acquired = True  # This process owns the lock now
         state_database_store.start_run()  # Insert the workflow_runs record
+        progress_tracker.set_workflow_state(
+            "PREPARING: checking folder and disk space"
+        )  # Startup state
+        progress_tracker.start_periodic_reports(
+            float(settings.progress_report_interval_seconds)
+        )  # Log the progress line from start to finish
         verify_output_directory_writable(
             settings
         )  # Verify read/write access to the output directory
         verify_available_disk_space(settings)  # Verify the minimum free disk space
+        progress_tracker.set_workflow_state(
+            "PREPARING: validating local files"
+        )  # Startup state
         register_local_exports_in_db(
             settings
         )  # Record every valid local .xlsx/.pdf in SQLite so decisions never need the browser
+        progress_tracker.set_workflow_state(
+            "PREPARING: indexing workbooks"
+        )  # Startup state
         indexed_count = index_all_xlsx_files_to_sqlite(
             settings
         )  # Index any existing local .xlsx files into the DB
@@ -6501,11 +6533,15 @@ def execute_automation_with_guards(
             application_logger.info(
                 "Indexed %d local .xlsx file(s) into SQLite.", indexed_count
             )  # Emit the info log
+        progress_tracker.set_workflow_state(
+            "PREPARING: parsing designations and NSNs"
+        )  # Startup state
         extract_designations_and_nsns(
             settings
         )  # Parse every local CAGE report into designation/NSN records (no browser)
-        return run_export_workflow(settings)  # Execute Stages 1, 2, and 3
+        return run_export_workflow(settings)  # Execute all five stages
     finally:  # Always remove the DB lock row, then close the single SQLite DB file
+        progress_tracker.stop_periodic_reports()  # Stop the periodic progress line first
         try:  # Remove the lock row first, even after Ctrl+C
             if lock_acquired:  # Only touch the lock when we own it
                 for _removal_attempt in range(
@@ -6656,9 +6692,7 @@ def run_export_workflow(
         extracted_qpl_numbers = run_published_qpl_stage(
             settings
         )  # Stage 1: Published QPL (DB, then local, then server)
-        progress_tracker.publish_progress(
-            full_report=True
-        )  # Print the full progress table
+        progress_tracker.publish_progress()  # Log the one-line progress report
         progress_tracker.set_stage_total(
             SUPPLIER_STAGE, len(extracted_qpl_numbers)
         )  # Set the Stage 2 total
@@ -6672,9 +6706,7 @@ def run_export_workflow(
         index_all_xlsx_files_to_sqlite(
             settings
         )  # Index the newly downloaded Stage 2 .xlsx files into SQLite
-        progress_tracker.publish_progress(
-            full_report=True
-        )  # Print the full progress table
+        progress_tracker.publish_progress()  # Log the one-line progress report
 
         collected_cage_codes = collect_cage_codes_for_qpls(
             extracted_qpl_numbers, settings
@@ -6768,9 +6800,8 @@ def run_export_workflow(
             progress_tracker.set_workflow_state(
                 "FINISHED" if workflow_finished_normally else "STOPPED"
             )  # Set the final state
-        progress_tracker.publish_progress(
-            full_report=True
-        )  # Print the final progress table
+        progress_tracker.publish_progress()  # Log the final one-line progress report
+        progress_tracker.log_failed_item_summary()  # Log which items failed, once at the end
         if sqlite_state_store is not None:  # Record the final run outcome in SQLite
             sqlite_state_store.finish_run(
                 progress_tracker.workflow_state,
