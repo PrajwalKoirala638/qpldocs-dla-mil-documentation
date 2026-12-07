@@ -225,6 +225,27 @@ OPTION_DETAILS_SCRIPT = (  # JavaScript extracting index, value, and trimmed lab
     "({index: option_index, value: option.value, label: option.text.trim()}))"  # Build one plain object per option
 )  # End of OPTION_DETAILS_SCRIPT
 
+MAX_DIAGNOSTIC_ITEMS = (
+    25  # Maximum number of rows or options written to the log by a diagnostic dump
+)
+
+LIST_ALL_SELECT_OPTIONS_SCRIPT = (  # JavaScript listing every option of every <select> on the page
+    "(selects) => selects.flatMap((select, selectIndex) => "  # Visit every dropdown with its position
+    "Array.from(select.options).map((option) => "  # Visit every option of that dropdown
+    "({selectIndex: selectIndex, value: option.value, label: option.text.trim()})))"  # Build one plain object per option
+)  # End of LIST_ALL_SELECT_OPTIONS_SCRIPT
+
+PAGE_DIAGNOSTICS_SCRIPT = """() => { // JavaScript describing the visible state of the page for failure diagnostics
+    const isVisible = (element) => !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length); // Visibility test
+    const describeInput = (element) => ({id: element.id, name: element.name || '', type: element.type || element.tagName.toLowerCase(), visible: isVisible(element), value: (element.value || '').slice(0, 60)}); // Summary of one input
+    return { // Collect everything in one object
+        text: (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 2000), // First 2000 characters of visible text
+        inputs: Array.from(document.querySelectorAll('input, textarea')).map(describeInput), // Every input and text area
+        selects: Array.from(document.querySelectorAll('select')).map((element) => ({id: element.id, visible: isVisible(element), optionCount: element.options.length, firstOptions: Array.from(element.options).slice(0, 12).map((option) => option.text.trim())})), // Every dropdown with its first options
+        links: Array.from(document.querySelectorAll('a')).filter(isVisible).slice(0, 25).map((element) => (element.innerText || element.title || '').trim().slice(0, 40)) // First visible links
+    }; // End of the result object
+}"""  # End of PAGE_DIAGNOSTICS_SCRIPT
+
 EXPORT_REQUEST_URL_PATTERN = re.compile(
     r"Reserved\.ReportViewerWebControl\.axd", re.IGNORECASE
 )  # Matches ReportViewer handler URLs
@@ -2138,6 +2159,8 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
             time.monotonic()
         )  # Monotonic start timestamp for the estimate
         self.workflow_state = "STARTING"  # Current high-level workflow state text
+        self.current_stage_name = ""  # Stage being processed right now
+        self.stage_start_times: dict[str, float] = {}  # Monotonic start time per stage
         self.report_stop_event: threading.Event | None = (
             None  # Stops the periodic progress reporter
         )
@@ -2258,42 +2281,66 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
     @synchronized("progress_lock")  # Synchronize the estimate
     def estimate_remaining_seconds(
         self,
-    ) -> float | None:  # Estimate the remaining seconds from the throughput so far
-        """Estimate the remaining wall-clock seconds, or None before the first download finishes."""  # Method docstring
-        newly_exported_count = sum(
-            stage_entry.completed_count
-            for stage_entry in self.stage_progress_map.values()
-        )  # Items downloaded this run
-        if newly_exported_count == 0:  # No rate is known yet
-            return None  # Unknown estimate
+    ) -> float | None:  # Estimate remaining time from the current stage's speed
+        """Estimate remaining seconds from this stage's own export speed, else from the whole run's speed."""  # Method docstring
+        current_entry = self.stage_progress_map.get(
+            self.current_stage_name
+        )  # Progress of the running stage
+        if (
+            current_entry is not None
+            and current_entry.completed_count > 0
+            and self.current_stage_name in self.stage_start_times
+        ):  # The stage has its own speed
+            seconds_per_item = (
+                time.monotonic() - self.stage_start_times[self.current_stage_name]
+            ) / current_entry.completed_count  # Stage speed
+        else:  # Fall back to the whole run
+            newly_exported_count = sum(
+                stage_entry.completed_count
+                for stage_entry in self.stage_progress_map.values()
+            )  # Items downloaded this run
+            if newly_exported_count == 0:  # No speed known yet
+                return None  # Unknown estimate
+            seconds_per_item = (
+                time.monotonic() - self.workflow_start_time
+            ) / newly_exported_count  # Run speed
         remaining_items_count = sum(
             (stage_entry.pending_count or 0) + stage_entry.ongoing_count
             for stage_entry in self.stage_progress_map.values()
-        )  # Pending plus active items across stages
-        elapsed_seconds = time.monotonic() - self.workflow_start_time  # Elapsed runtime
-        return (
-            elapsed_seconds / newly_exported_count
-        ) * remaining_items_count  # Extrapolate the remaining time
+        )  # Pending plus active items
+        return seconds_per_item * remaining_items_count  # Extrapolate
 
     @synchronized("progress_lock")  # Synchronize the line formatting
     def render_progress_line(
         self,
     ) -> str:  # Render the whole progress as one console line
-        """Return one line: state, overall percent, per-stage counts, ongoing and failed items, elapsed time, and the estimate."""  # Method docstring
+        """Return one line: state, overall percent, per-stage counts and percents, ongoing items, speed, elapsed time, and the estimate."""  # Method docstring
         stage_parts: list[str] = []  # One short text per stage
         for stage_entry in self.stage_progress_map.values():  # Visit every stage
-            total_display = (
-                "?" if stage_entry.total_items is None else str(stage_entry.total_items)
-            )  # Total or '?' when unknown
+            processed_count = (
+                stage_entry.successful_count + stage_entry.failed_count
+            )  # Finished items of the stage
+            if stage_entry.total_items is None:  # Total not known yet
+                count_text = f"{processed_count}/?"  # Unknown total
+            else:  # Known total
+                stage_percent = (
+                    100.0
+                    if stage_entry.total_items == 0
+                    else 100.0 * processed_count / stage_entry.total_items
+                )  # Stage percentage
+                count_text = f"{processed_count}/{stage_entry.total_items} ({stage_percent:.0f}%)"  # Count with percent
+            marker_text = (
+                "*" if stage_entry.stage_name == self.current_stage_name else ""
+            )  # Mark the running stage
             failed_suffix = (
-                f" ({stage_entry.failed_count} failed)"
+                f" [{stage_entry.failed_count} failed]"
                 if stage_entry.failed_count
                 else ""
             )  # Failures of this stage
             stage_parts.append(
-                f"{stage_entry.stage_name} {stage_entry.successful_count + stage_entry.failed_count}/{total_display}{failed_suffix}"
-            )  # Stage text (processed items)
-        total_successful = sum(
+                f"{marker_text}{stage_entry.stage_name} {count_text}{failed_suffix}"
+            )  # Stage text
+        total_processed = sum(
             stage_entry.successful_count + stage_entry.failed_count
             for stage_entry in self.stage_progress_map.values()
         )  # All processed items
@@ -2302,10 +2349,24 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
             for stage_entry in self.stage_progress_map.values()
             if stage_entry.total_items is not None
         )  # All known totals
-        total_ongoing = sum(
-            stage_entry.ongoing_count
+        ongoing_labels = sorted(
+            label
             for stage_entry in self.stage_progress_map.values()
+            for label in stage_entry.ongoing_item_labels
         )  # Items running now
+        ongoing_text = ", ".join(label[:30] for label in ongoing_labels[:3]) + (
+            " ..." if len(ongoing_labels) > 3 else ""
+        )  # A few ongoing labels
+        elapsed_seconds = time.monotonic() - self.workflow_start_time  # Elapsed runtime
+        newly_exported_count = sum(
+            stage_entry.completed_count
+            for stage_entry in self.stage_progress_map.values()
+        )  # Items downloaded this run
+        speed_text = (
+            f"{newly_exported_count / (elapsed_seconds / 60.0):.1f}/min"
+            if elapsed_seconds > 0 and newly_exported_count
+            else "n/a"
+        )  # Download speed
         remaining_seconds = (
             self.estimate_remaining_seconds()
         )  # Estimated remaining seconds
@@ -2314,12 +2375,79 @@ class ProgressTracker:  # Thread-safe progress aggregator and console summary pr
             if remaining_seconds is None
             else format_duration_hms(remaining_seconds)
         )  # Estimate text
-        return (
-            f"PROGRESS [{self.workflow_state}] {self.compute_overall_percent():.1f}% ({total_successful}/{total_known}) | "
-            + ", ".join(stage_parts)
-            + f" | ongoing {total_ongoing}, failed {self.total_failed_count()}"
-            + f" | elapsed {format_duration_hms(time.monotonic() - self.workflow_start_time)}, est. remaining {remaining_display}"
+        ongoing_suffix = (
+            f" ({ongoing_text})" if ongoing_text else ""
+        )  # Ongoing labels in brackets
+        return (  # Assemble the complete progress line
+            f"PROGRESS [{self.workflow_state}] {self.compute_overall_percent():.1f}% ({total_processed}/{total_known}) | "  # State and overall percent
+            + " ; ".join(stage_parts)  # Per-stage counts
+            + f" | ongoing {len(ongoing_labels)}{ongoing_suffix}"  # Ongoing items
+            + f", failed {self.total_failed_count()} | speed {speed_text}"  # Failures and speed
+            + f" | elapsed {format_duration_hms(elapsed_seconds)}, est. remaining {remaining_display}"  # Timing
         )  # The complete progress line
+
+    @synchronized("progress_lock")  # Synchronize the stage start
+    def begin_stage(self, stage_name: str) -> None:  # Announce the start of a stage
+        """Mark stage_name as the running stage and log a banner."""  # Method docstring
+        stage_entry = self.stage_progress_map[stage_name]  # Progress of the stage
+        self.current_stage_name = stage_name  # Remember the running stage
+        self.stage_start_times[stage_name] = time.monotonic()  # Start the stage timer
+        self.workflow_state = f"RUNNING: {stage_name}"  # Show the stage in the state
+        application_logger.info(
+            "===== STAGE START: %s | total %s | already finished %d =====",
+            stage_name,
+            "?" if stage_entry.total_items is None else stage_entry.total_items,
+            stage_entry.successful_count,
+        )  # Banner
+        self.publish_progress()  # Show the progress line
+
+    @synchronized("progress_lock")  # Synchronize the stage end
+    def end_stage(self, stage_name: str) -> None:  # Announce the end of a stage
+        """Log how the stage ended: counts, duration, and seconds per newly exported item."""  # Method docstring
+        stage_entry = self.stage_progress_map[stage_name]  # Progress of the stage
+        stage_seconds = time.monotonic() - self.stage_start_times.get(
+            stage_name, time.monotonic()
+        )  # Stage duration
+        seconds_per_item = (
+            f"{stage_seconds / stage_entry.completed_count:.1f}s"
+            if stage_entry.completed_count
+            else "n/a"
+        )  # Average per new item
+        application_logger.info(
+            "===== STAGE END: %s | exported %d, skipped %d, failed %d of %s | took %s | %s per exported item =====",
+            stage_name,
+            stage_entry.completed_count,
+            stage_entry.skipped_count,
+            stage_entry.failed_count,
+            "?" if stage_entry.total_items is None else stage_entry.total_items,
+            format_duration_hms(stage_seconds),
+            seconds_per_item,
+        )  # Banner
+        self.publish_progress()  # Show the progress line
+
+    @synchronized("progress_lock")  # Synchronize the state restore
+    def restore_running_state(
+        self,
+    ) -> None:  # Return to the running state after an outage
+        """Set the state back to RUNNING, keeping the stage name."""  # Method docstring
+        self.workflow_state = (
+            f"RUNNING: {self.current_stage_name}"
+            if self.current_stage_name
+            else "RUNNING"
+        )  # Restore the banner
+
+    @synchronized("progress_lock")  # Synchronize the final summary
+    def log_final_summary(self) -> None:  # Log one line per stage at the very end
+        """Log the final counts of every stage."""  # Method docstring
+        for stage_entry in self.stage_progress_map.values():  # Every stage
+            application_logger.info(
+                "FINAL [%s]: total %s, exported %d, skipped %d, failed %d.",
+                stage_entry.stage_name,
+                "?" if stage_entry.total_items is None else stage_entry.total_items,
+                stage_entry.completed_count,
+                stage_entry.skipped_count,
+                stage_entry.failed_count,
+            )  # One line per stage
 
     def publish_progress(self) -> None:  # Log the one-line progress report
         """Log the progress as a single line."""  # Method docstring
@@ -3003,7 +3131,7 @@ def first_value_to_the_right(
     return ""  # Nothing to the right
 
 
-def extract_designation_nsn_entries(
+def extract_designation_nsn_entries_legacy(
     sheet_rows: list[tuple[str, ...]],
 ) -> tuple[list[DesignationEntry], bool]:  # Parse one worksheet
     """Read Government Designation and NSN pairs from a table layout, or from 'Label: value' cells as a fallback."""  # Function docstring
@@ -3169,6 +3297,238 @@ def extract_designation_nsn_entries(
                         )  # Attach to the designation
     flush_pending_designation()  # Close the last designation
     return entries, found_label  # Entries and whether labels existed
+
+
+def locate_designation_header_rows(
+    sheet_rows: list[tuple[str, ...]],
+) -> list[
+    tuple[int, list[int], list[int]]
+]:  # Find every table header row of a worksheet
+    """Return (row index, designation columns, NSN columns) for each header row that has a bare Govt Designation header."""  # Function docstring
+    header_rows: list[tuple[int, list[int], list[int]]] = []  # Collected header blocks
+    for row_index, row_values in enumerate(sheet_rows):  # Visit every row
+        designation_columns = [  # Columns holding a bare designation header
+            column_index  # The column number of a matching header cell
+            for column_index, cell_text in enumerate(
+                row_values
+            )  # Visit every cell of the row
+            if is_bare_header(
+                cell_text, DESIGNATION_HEADER_REGEX
+            )  # Keep only designation headers
+        ]  # End of the designation column list
+        if not designation_columns:  # Not a header row
+            continue  # Next row
+        nsn_columns: list[int] = []  # NSN header columns of this block
+        for nearby_index in (
+            row_index,
+            row_index - 1,
+            row_index + 1,
+        ):  # Same row first, then the rows around it
+            if 0 <= nearby_index < len(sheet_rows):  # Stay inside the sheet
+                nsn_columns = [  # Bare NSN headers of the nearby row
+                    column_index  # The column number of a matching header cell
+                    for column_index, cell_text in enumerate(
+                        sheet_rows[nearby_index]
+                    )  # Visit every cell of the nearby row
+                    if is_bare_header(
+                        cell_text, NSN_HEADER_REGEX
+                    )  # Keep only NSN headers
+                ]  # End of the NSN column list
+            if nsn_columns:  # Found them
+                break  # Stop looking
+        header_rows.append(
+            (row_index, designation_columns, nsn_columns)
+        )  # Remember this header block
+    return header_rows  # Return every header block
+
+
+def find_cell_near_column(
+    row_values: tuple[str, ...],
+    header_column: int,
+    other_header_columns: set[int],
+    maximum_column_drift: int,
+    rejected_value_regex: re.Pattern[str] | None = None,
+) -> str:  # Read a data cell that may sit a few columns away from its header
+    """Return the cell under header_column, or the closest non-empty cell within maximum_column_drift columns."""  # Function docstring
+    candidate_columns = [header_column]  # The exact column is always tried first
+    for drift_offset in range(
+        1, maximum_column_drift + 1
+    ):  # Then columns further and further away
+        candidate_columns.extend(
+            [header_column + drift_offset, header_column - drift_offset]
+        )  # Right then left
+    for candidate_column in candidate_columns:  # Try each candidate column in order
+        if candidate_column < 0 or candidate_column >= len(
+            row_values
+        ):  # Outside the row
+            continue  # Next candidate
+        if (
+            candidate_column != header_column
+            and candidate_column in other_header_columns
+        ):  # Column belongs to another header
+            continue  # Never steal another header's cell
+        cell_text = row_values[candidate_column].strip()  # Trimmed candidate text
+        if not cell_text:  # Empty cell
+            continue  # Next candidate
+        if rejected_value_regex is not None and rejected_value_regex.fullmatch(
+            cell_text
+        ):  # Value of the wrong kind
+            continue  # Next candidate
+        return row_values[candidate_column]  # Found the cell
+    return ""  # Nothing found near the header
+
+
+def extract_table_layout_entries(
+    sheet_rows: list[tuple[str, ...]],
+    header_rows: list[tuple[int, list[int], list[int]]],
+    column_drift: int,
+) -> list[
+    DesignationEntry
+]:  # Parse every header block of a worksheet with a given column tolerance
+    """Read designation/NSN pairs under each header block, allowing data cells to sit column_drift columns away."""  # Function docstring
+    entries: list[DesignationEntry] = []  # Collected entries
+    for block_number, (header_index, designation_columns, nsn_columns) in enumerate(
+        header_rows
+    ):  # Each header block
+        block_end = (
+            header_rows[block_number + 1][0]
+            if block_number + 1 < len(header_rows)
+            else len(sheet_rows)
+        )  # Next header closes the block
+        header_column_set = set(designation_columns) | set(
+            nsn_columns
+        )  # Every header column of the block
+        current_designation = ""  # Designation carried forward to continuation rows
+        for row_index in range(header_index + 1, block_end):  # Data rows of this block
+            row_values = sheet_rows[row_index]  # Cells of this row
+            designation_cell = ""  # Designation cell of this row
+            for (
+                designation_column
+            ) in designation_columns:  # Try each designation header column
+                designation_cell = find_cell_near_column(
+                    row_values,
+                    designation_column,
+                    header_column_set - {designation_column},
+                    column_drift,
+                    NSN_VALUE_REGEX,
+                )  # Never accept an NSN as a designation
+                if designation_cell.strip():  # Found one
+                    break  # Stop searching
+            nsn_cell = ""  # NSN cell of this row
+            for nsn_column in nsn_columns:  # Try each NSN header column
+                nsn_cell = find_cell_near_column(
+                    row_values,
+                    nsn_column,
+                    header_column_set - {nsn_column},
+                    column_drift,
+                )  # Nearest NSN cell
+                if nsn_cell.strip():  # Found one
+                    break  # Stop searching
+            if not NSN_VALUE_REGEX.search(
+                nsn_cell
+            ):  # The header-based NSN cell holds no real NSN
+                pattern_cell = next(
+                    (
+                        cell_text
+                        for cell_text in row_values
+                        if NSN_VALUE_REGEX.search(cell_text)
+                        and cell_text != designation_cell
+                    ),
+                    "",
+                )  # An NSN is recognisable by its pattern alone
+                if pattern_cell:  # Found an NSN somewhere in the row
+                    nsn_cell = pattern_cell  # Use it
+            if nsn_cell and is_bare_header(
+                nsn_cell, NSN_HEADER_REGEX
+            ):  # A repeated NSN header line is not data
+                continue  # Skip it
+            if designation_cell and FOOTER_ROW_REGEX.match(
+                designation_cell
+            ):  # Footer or total line
+                continue  # Skip it
+            if designation_cell.strip():  # A designation starts (or restarts) the group
+                current_designation = (
+                    designation_cell.strip()
+                )  # Preserve the original text, trimmed
+            elif not (
+                nsn_cell and current_designation
+            ):  # Nothing that can attach to a designation
+                continue  # Nothing to record
+            for nsn_value in split_nsn_cell(
+                nsn_cell
+            ):  # One entry per NSN (or one with '' when none)
+                entries.append(
+                    DesignationEntry(
+                        current_designation,
+                        nsn_value,
+                        row_index + 1,
+                        designation_cell,
+                        nsn_cell,
+                    )
+                )  # Record the pair
+    return entries  # Every entry of the worksheet
+
+
+def extract_designation_nsn_entries(
+    sheet_rows: list[tuple[str, ...]],
+) -> tuple[
+    list[DesignationEntry], bool
+]:  # Parse one worksheet, tolerating shifted data columns
+    """Parse designation/NSN pairs; try exact columns first, then allow 1 and 2 columns of drift, then the label layout."""  # Function docstring
+    header_rows = locate_designation_header_rows(sheet_rows)  # Find the table headers
+    if not header_rows:  # No table layout
+        return extract_designation_nsn_entries_legacy(
+            sheet_rows
+        )  # Use the 'Label: value' parser
+    for column_drift in (0, 1, 2):  # Exact columns first, then growing tolerance
+        table_entries = extract_table_layout_entries(
+            sheet_rows, header_rows, column_drift
+        )  # Parse with this tolerance
+        if table_entries:  # Something was found
+            if column_drift:  # Only report when drift was needed
+                application_logger.warning(
+                    "Designation columns were offset from their headers; parsed with a drift of %d column(s).",
+                    column_drift,
+                )  # Explain
+            return table_entries, True  # Done
+    application_logger.warning(
+        "Designation header found at row(s) %s but no data rows could be read.",
+        [header_row[0] + 1 for header_row in header_rows],
+    )  # Explain the empty result
+    return [], True  # Headers existed, rows did not
+
+
+def log_sheet_sample_rows(
+    file_name: str, named_sheets: list[tuple[str, list[tuple[str, ...]]]]
+) -> None:  # Show what a workbook really contains when nothing could be parsed
+    """Log the first non-empty rows of every worksheet, with column numbers, so the layout can be seen."""  # Function docstring
+    for sheet_name, sheet_rows in named_sheets:  # Every worksheet
+        application_logger.warning(
+            "SAMPLE of %s, sheet %r (%d row(s)):",
+            file_name,
+            sheet_name,
+            len(sheet_rows),
+        )  # Heading
+        shown_row_count = 0  # Rows shown so far
+        for row_number, row_values in enumerate(sheet_rows, start=1):  # Every row
+            non_empty_cells = [
+                (column_index, cell_text)
+                for column_index, cell_text in enumerate(row_values)
+                if cell_text
+            ]  # Non-empty cells with their column numbers
+            if not non_empty_cells:  # Blank row
+                continue  # Skip it
+            application_logger.warning(
+                "  row %d: %s",
+                row_number,
+                " | ".join(
+                    f"[{column_index}]{cell_text[:40]}"
+                    for column_index, cell_text in non_empty_cells
+                ),
+            )  # Show the cells
+            shown_row_count += 1  # Count the shown row
+            if shown_row_count >= MAX_DIAGNOSTIC_ITEMS:  # Enough shown
+                break  # Next worksheet
 
 
 def read_report_context(
@@ -3347,6 +3707,30 @@ def extract_designations_and_nsns(
             )  # Tell the user
         elif reported_count is not None:  # The counts agree
             status_detail += f"; matches the report's Total Record Count ({reported_count})"  # Record the confirmation
+        if not file_entries:  # Nothing was parsed from this file
+            log_sheet_sample_rows(
+                report_file.name, named_sheets
+            )  # Show the real layout so the parser can be fixed
+        else:  # Entries were parsed
+            application_logger.info(
+                "%s: %d entr%s, %d distinct designation(s), %d distinct NSN(s).",
+                report_file.name,
+                len(file_entries),
+                "y" if len(file_entries) == 1 else "ies",
+                len(
+                    {
+                        normalize_designation_key(entry.designation)
+                        for _sheet_name, entry in file_entries
+                    }
+                ),
+                len(
+                    {
+                        normalize_nsn_key(entry.nsn)
+                        for _sheet_name, entry in file_entries
+                        if entry.nsn
+                    }
+                ),
+            )  # Per-file result
         sqlite_state_store.save_designation_entries(
             report_file, file_status, status_detail, cage_code, qpl_label, file_entries
         )  # Store everything in one transaction
@@ -3373,6 +3757,17 @@ def extract_designations_and_nsns(
         "Government designation list in SQLite: %d unique designation(s).",
         designation_count,
     )  # Log the list size
+    for (
+        preview_designation,
+        preview_token,
+    ) in sqlite_state_store.get_all_government_designations()[
+        :10
+    ]:  # First few designations of the list
+        application_logger.debug(
+            "Designation list preview: %r (file token %s).",
+            preview_designation,
+            preview_token,
+        )  # Show them
     return len(files_to_parse), total_entries  # Files parsed and entries stored
 
 
@@ -4448,7 +4843,7 @@ def wait_for_network_recovery_unlocked(
     application_logger.info(
         "Connectivity restored after %s.", format_duration_hms(total_waited_seconds)
     )  # Log the recovery
-    progress_tracker.set_workflow_state("RUNNING")  # Restore the RUNNING banner
+    progress_tracker.restore_running_state()  # Restore the RUNNING banner
     return total_waited_seconds  # Return the seconds waited
 
 
@@ -5178,67 +5573,280 @@ def submit_search_criteria_and_continue(
     )  # Wait for the postback to populate the results
 
 
+def normalize_label_for_matching(
+    label_text: str,
+) -> str:  # Make near-identical labels compare equal
+    """Lower-case the text, expand 'govt' to 'government', and collapse punctuation and spacing."""  # Function docstring
+    expanded_text = (
+        label_text.lower().replace("gov't", "government").replace("govt", "government")
+    )  # Expand the abbreviations
+    return re.sub(
+        r"[^a-z0-9]+", " ", expanded_text
+    ).strip()  # Collapse everything that is not a letter or digit
+
+
+def log_page_diagnostics(
+    browser_page: Page | None, failure_reason: str
+) -> None:  # Explain a failure with the page's real state
+    """Log the URL, title, visible text, inputs, dropdowns and links of the page."""  # Function docstring
+    if browser_page is None or browser_page.is_closed():  # No page to inspect
+        application_logger.warning(
+            "PAGE DIAGNOSTICS (%s): no open page.", failure_reason
+        )  # Say so
+        return  # Nothing else to do
+    try:  # Reading the page can fail when the browser is dying
+        page_summary = browser_page.evaluate(
+            PAGE_DIAGNOSTICS_SCRIPT
+        )  # Collect the page state
+        application_logger.warning(
+            "PAGE DIAGNOSTICS (%s): url=%s title=%r",
+            failure_reason,
+            browser_page.url,
+            browser_page.title(),
+        )  # Where we are
+        application_logger.warning(
+            "PAGE DIAGNOSTICS visible text: %r", page_summary["text"]
+        )  # What the page says
+        for input_summary in page_summary["inputs"][
+            :MAX_DIAGNOSTIC_ITEMS
+        ]:  # The first inputs
+            application_logger.warning(
+                "PAGE DIAGNOSTICS input: %s", input_summary
+            )  # Show one input
+        for select_summary in page_summary["selects"][
+            :MAX_DIAGNOSTIC_ITEMS
+        ]:  # The first dropdowns
+            application_logger.warning(
+                "PAGE DIAGNOSTICS dropdown: %s", select_summary
+            )  # Show one dropdown
+        application_logger.warning(
+            "PAGE DIAGNOSTICS links: %s", page_summary["links"]
+        )  # Show the links
+    except PlaywrightError as diagnostics_error:  # Diagnostics must never raise
+        application_logger.warning(
+            "PAGE DIAGNOSTICS (%s) failed: %s", failure_reason, diagnostics_error
+        )  # Report the problem
+
+
 def select_report_option_by_label(
     browser_page: Page, report_option_label: str, settings: AutomationSettings
-) -> str:  # Select a report by text
-    """Select the report whose visible dropdown text equals report_option_label, wait for the postback, and return that text."""  # Function docstring
-    label_regex = re.compile(
-        rf"^\s*{re.escape(report_option_label)}\s*$", re.IGNORECASE
-    )  # Exact text match, ignoring case and spacing
-    dropdown_locator = browser_page.locator("select").filter(
-        has=browser_page.locator("option", has_text=label_regex)
-    )  # The <select> holding that option
-    try:  # Wait for the dropdown that contains the report
-        wait_for_element_visible(
-            dropdown_locator,
-            f"report dropdown containing '{report_option_label}'",
-            settings.element_timeout_milliseconds,
-        )  # Wait
-    except ReportAutomationError:  # The report name is not in any dropdown
-        available_labels = browser_page.locator("select option").evaluate_all(
-            "(options) => options.map((option) => option.textContent.trim())"
-        )  # Every option text
-        application_logger.error(
-            "Report '%s' not found. Dropdown options on the page: %s",
-            report_option_label,
-            available_labels,
-        )  # Show what exists
-        raise  # Re-raise the visibility error
-    matching_option_text = (
-        dropdown_locator.first.locator("option", has_text=label_regex)
-        .first.inner_text()
-        .strip()
-    )  # Exact option text
+) -> str:  # Select a report by its text, tolerating spelling differences
+    """Select the dropdown option whose normalized text equals report_option_label (or contains all its words)."""  # Function docstring
+    wanted_key = normalize_label_for_matching(
+        report_option_label
+    )  # Normalized wanted text
+    wanted_words = set(wanted_key.split())  # Individual words for the fallback match
+    wait_for_element_visible(
+        browser_page.locator("select"),
+        "any dropdown on the Reports page",
+        settings.element_timeout_milliseconds,
+    )  # Wait for a dropdown
+    option_entries = browser_page.locator("select").evaluate_all(
+        LIST_ALL_SELECT_OPTIONS_SCRIPT
+    )  # Every option of every dropdown
     application_logger.debug(
-        "Selecting report option by text %r.", matching_option_text
-    )  # Log the selection
-    try:  # Select the option by its visible text
-        dropdown_locator.first.select_option(
-            label=matching_option_text
-        )  # Trigger the option selection
+        "The page offers %d dropdown option(s); looking for %r.",
+        len(option_entries),
+        report_option_label,
+    )  # Log the search
+    matching_entry = next(
+        (
+            entry
+            for entry in option_entries
+            if normalize_label_for_matching(entry["label"]) == wanted_key
+        ),
+        None,
+    )  # Exact normalized match
+    if matching_entry is None:  # No exact match
+        matching_entry = next(
+            (
+                entry
+                for entry in option_entries
+                if wanted_words
+                and wanted_words
+                <= set(normalize_label_for_matching(entry["label"]).split())
+            ),
+            None,
+        )  # Option containing every wanted word
+        if matching_entry is not None:  # The fallback worked
+            application_logger.warning(
+                "Report %r matched loosely to dropdown text %r.",
+                report_option_label,
+                matching_entry["label"],
+            )  # Tell the user
+    if matching_entry is None:  # Still nothing
+        application_logger.error(
+            "Report %r not found. All dropdown options: %s",
+            report_option_label,
+            [entry["label"] for entry in option_entries],
+        )  # Show what exists
+        log_page_diagnostics(
+            browser_page, f"report {report_option_label!r} missing from the dropdown"
+        )  # Dump the page
+        raise ReportAutomationError(
+            f"Report '{report_option_label}' is not in any dropdown."
+        )  # Fail the item
+    dropdown_locator = browser_page.locator("select").nth(
+        int(matching_entry["selectIndex"])
+    )  # The dropdown holding the report
+    try:  # Select by value when it has one, otherwise by text
+        if matching_entry["value"]:  # The option has a value
+            dropdown_locator.select_option(
+                value=matching_entry["value"]
+            )  # Select by value
+        else:  # No value attribute
+            dropdown_locator.select_option(
+                label=matching_entry["label"]
+            )  # Select by text
     except PlaywrightError as selection_error:  # Wrap the selection error
         raise ReportAutomationError(
-            f"Could not select report '{report_option_label}': {selection_error}"
+            f"Could not select report '{matching_entry['label']}': {selection_error}"
         ) from selection_error  # Raise
     wait_for_ajax_postback_idle(
         browser_page, settings
-    )  # Wait for the postback to update the form controls
-    dropdown_locator = browser_page.locator("select").filter(
-        has=browser_page.locator("option", has_text=label_regex)
-    )  # Re-locate after the DOM replacement
+    )  # Wait for the postback to update the form
     selected_text = (
-        dropdown_locator.first.locator("option:checked").inner_text().strip()
-    )  # Currently selected text
-    if not label_regex.fullmatch(
-        selected_text
-    ):  # Verify the selection persisted after the postback
+        browser_page.locator("select")
+        .nth(int(matching_entry["selectIndex"]))
+        .locator("option:checked")
+        .inner_text()
+        .strip()
+    )  # What is selected now
+    if normalize_label_for_matching(selected_text) != normalize_label_for_matching(
+        matching_entry["label"]
+    ):  # The selection did not stick
         raise ReportAutomationError(
             f"Report selection mismatch for '{report_option_label}' (selected '{selected_text}')."
-        )  # Mismatch error
+        )  # Raise
+    application_logger.debug("Report selected: %s", selected_text)  # Log the result
+    return selected_text  # Return the selected text
+
+
+def select_dropdown_option_matching_text(
+    browser_page: Page, wanted_text: str, settings: AutomationSettings
+) -> bool:  # Pick a dropdown option equal to wanted_text if one exists
+    """Select the option whose normalized text equals wanted_text in any dropdown; return True when one was selected."""  # Function docstring
+    wanted_key = normalize_label_for_matching(wanted_text)  # Normalized wanted text
+    if not wanted_key:  # Nothing to look for
+        return False  # No match possible
+    option_entries = browser_page.locator("select").evaluate_all(
+        LIST_ALL_SELECT_OPTIONS_SCRIPT
+    )  # Every option of every dropdown
+    matching_entry = next(
+        (
+            entry
+            for entry in option_entries
+            if normalize_label_for_matching(entry["label"]) == wanted_key
+        ),
+        None,
+    )  # Exact normalized match
+    if matching_entry is None:  # No such option
+        return False  # Not found
     application_logger.debug(
-        "Report selected: %s", selected_text
-    )  # Log the selected text
-    return selected_text  # Return the selected option text
+        "Choosing dropdown option %r.", matching_entry["label"]
+    )  # Log the choice
+    dropdown_locator = browser_page.locator("select").nth(
+        int(matching_entry["selectIndex"])
+    )  # The dropdown holding it
+    try:  # Select by value when possible
+        if matching_entry["value"]:  # The option has a value
+            dropdown_locator.select_option(
+                value=matching_entry["value"]
+            )  # Select by value
+        else:  # No value attribute
+            dropdown_locator.select_option(
+                label=matching_entry["label"]
+            )  # Select by text
+    except PlaywrightError as selection_error:  # Wrap the error
+        raise ReportAutomationError(
+            f"Could not choose '{wanted_text}' from a dropdown: {selection_error}"
+        ) from selection_error  # Raise
+    wait_for_ajax_postback_idle(browser_page, settings)  # Wait for the postback
+    return True  # Selected
+
+
+def submit_designation_criteria_and_continue(
+    browser_page: Page, designation_text: str, settings: AutomationSettings
+) -> None:  # Enter a Government Designation in whatever control the page offers
+    """Type the designation into its field (or choose it from a dropdown), click Next Step if present, and wait."""  # Function docstring
+    candidate_fields = [  # Controls tried in order
+        (
+            "box labelled Government Designation",
+            browser_page.get_by_label(
+                re.compile(r"gov(?:ernmen)?t\.?\s+designation", re.IGNORECASE)
+            ).and_(
+                browser_page.locator("input[type='text'], input:not([type]), textarea")
+            ),
+        ),  # Labelled text box
+        (
+            f"txtCriteria (#{SEARCH_BOX_ELEMENT_ID})",
+            browser_page.locator(f"#{SEARCH_BOX_ELEMENT_ID}"),
+        ),  # The usual criteria box
+        (
+            "first visible text box",
+            browser_page.locator(
+                "input[type='text']:visible, input:not([type]):visible"
+            ),
+        ),  # Any visible text box
+    ]  # End of the candidate list
+    entered_designation = False  # Whether the designation was entered
+    chosen_from_dropdown = False  # Whether it came from a dropdown
+    for field_description, field_locator in candidate_fields:  # Try each control
+        try:  # A missing control only moves on to the next one
+            field_locator.first.wait_for(
+                state="visible",
+                timeout=settings.export_menu_attempt_timeout_milliseconds,
+            )  # Wait briefly
+            field_locator.first.fill(designation_text)  # Type the designation
+            application_logger.debug(
+                "Designation %r entered in the %s.", designation_text, field_description
+            )  # Log where
+            entered_designation = True  # Success
+            break  # Stop trying
+        except PlaywrightError as field_error:  # Not usable
+            application_logger.debug(
+                "The %s is not usable: %s",
+                field_description,
+                str(field_error).splitlines()[0],
+            )  # Log why
+    if not entered_designation:  # No text control worked
+        chosen_from_dropdown = select_dropdown_option_matching_text(
+            browser_page, designation_text, settings
+        )  # Maybe it is a dropdown
+        entered_designation = chosen_from_dropdown  # Success when chosen
+    if not entered_designation:  # Nothing worked
+        log_page_diagnostics(
+            browser_page, f"no field accepts designation {designation_text!r}"
+        )  # Dump the page
+        raise ReportAutomationError(
+            f"No field or dropdown accepted the designation {designation_text!r}."
+        )  # Fail the item
+    next_step_locator = (  # Resilient locator for the Next Step button
+        browser_page.locator(f"#{NEXT_STEP_BUTTON_ELEMENT_ID}")  # By element id
+        .or_(
+            browser_page.get_by_role(
+                "button", name=re.compile(r"next\s*step", re.IGNORECASE)
+            )
+        )  # Or by button text
+        .or_(browser_page.locator("input[value*='Next' i]"))  # Or by input value
+    )  # End of the locator
+    try:  # This report may go straight to Show Report
+        next_step_locator.first.wait_for(
+            state="visible", timeout=settings.export_menu_attempt_timeout_milliseconds
+        )  # Wait briefly
+    except PlaywrightTimeoutError:  # No Next Step button
+        application_logger.debug(
+            "No Next Step button; continuing straight to Show Report."
+        )  # Log the skip
+        return  # Show Report comes next
+    next_step_locator.first.click()  # Click Next Step
+    wait_for_ajax_postback_idle(browser_page, settings)  # Wait for the postback
+    if not chosen_from_dropdown and select_dropdown_option_matching_text(
+        browser_page, designation_text, settings
+    ):  # A second-step dropdown listed the designation
+        application_logger.debug(
+            "Designation %r chosen from the second-step dropdown.", designation_text
+        )  # Log it
 
 
 def submit_report_criteria_and_continue(
@@ -5946,6 +6554,13 @@ def export_nsn_report_for_nsn(
             browser_page, browser_context, single_tab_guard, settings, nsn_base_name
         )  # Export Excel and PDF
         return nsn_excel_path  # Return the path of the validated Excel file
+    except (
+        ReportAutomationError
+    ) as export_error:  # Explain the failure before the retry logic sees it
+        log_page_diagnostics(
+            browser_session.primary_page, f"Stage 4 NSN {target_nsn}: {export_error}"
+        )  # Dump the page
+        raise  # Let the retry logic decide
     finally:  # Always close Chromium immediately after this NSN
         close_browser_when_not_needed(browser_session)  # Shut down the browser
 
@@ -5978,9 +6593,9 @@ def export_designation_report_for_designation(
         select_report_option_by_label(
             browser_page, settings.designation_report_option_label, settings
         )  # Select Manufacturers by Govt Designation
-        submit_report_criteria_and_continue(
-            browser_page, target_designation, "Government Designation", settings
-        )  # Enter the designation
+        submit_designation_criteria_and_continue(
+            browser_page, target_designation, settings
+        )  # Enter the designation wherever the page wants it
         trigger_and_wait_for_report_render(
             browser_page, settings
         )  # Click Show Report and wait
@@ -5992,6 +6607,14 @@ def export_designation_report_for_designation(
             designation_base_name,
         )  # Export Excel and PDF
         return designation_excel_path  # Return the path of the validated Excel file
+    except (
+        ReportAutomationError
+    ) as export_error:  # Explain the failure before the retry logic sees it
+        log_page_diagnostics(
+            browser_session.primary_page,
+            f"Stage 5 designation {target_designation!r}: {export_error}",
+        )  # Dump the page
+        raise  # Let the retry logic decide
     finally:  # Always close Chromium immediately after this designation
         close_browser_when_not_needed(browser_session)  # Shut down the browser
 
@@ -6679,35 +7302,126 @@ def run_published_qpl_stage(
     return parsed_qpl_numbers  # Return the parsed QPL numbers
 
 
+def run_guarded_stage(
+    settings: AutomationSettings, stage_name: str, stage_runner: Callable[[], list[str]]
+) -> list[str]:  # Run one stage so that an error in it can never skip the next stage
+    """Run stage_runner inside stage banners; only fatal errors propagate, other errors are logged and counted."""  # Function docstring
+    progress_tracker.begin_stage(stage_name)  # Announce the stage
+    try:  # Run the stage
+        failed_items = stage_runner()  # Process every item of the stage
+    except (
+        FatalAutomationError
+    ):  # Deliberate stops (outage, disk full, abort) must stop the run
+        raise  # Propagate
+    except (
+        ReportAutomationError,
+        PlaywrightError,
+    ) as stage_error:  # Anything else only fails this stage
+        application_logger.exception(
+            "Stage %r failed with an error; continuing with the next stage.", stage_name
+        )  # Log with the traceback
+        failed_items = [f"<stage error: {stage_error}>"]  # Count the stage as failed
+    index_all_xlsx_files_to_sqlite(
+        settings
+    )  # Index the newly downloaded .xlsx files into SQLite
+    progress_tracker.end_stage(stage_name)  # Announce the end of the stage
+    return failed_items  # Return the failed items
+
+
+def run_nsn_and_designation_stages(
+    settings: AutomationSettings,
+) -> tuple[list[str], list[str]]:  # Run Stage 4 completely, then Stage 5
+    """Load both lists, publish both totals up front, export every NSN report first, then every designation report."""  # Function docstring
+    nsn_list = (
+        sqlite_state_store.get_all_nsn_numbers()
+        if sqlite_state_store is not None
+        else []
+    )  # Stage 4 input
+    designation_entries = (
+        sqlite_state_store.get_all_government_designations()
+        if sqlite_state_store is not None
+        else []
+    )  # Stage 5 input
+    application_logger.info(
+        "Stage 4 and 5 inputs: %d NSN(s), %d unique designation(s).",
+        len(nsn_list),
+        len(designation_entries),
+    )  # Log the inputs
+    if not nsn_list:  # Nothing for Stage 4
+        application_logger.warning(
+            "The NSN list in SQLite is empty; Stage 4 has nothing to export."
+        )  # Warn
+    if not designation_entries:  # Nothing for Stage 5
+        application_logger.warning(
+            "The designation list in SQLite is empty; Stage 5 has nothing to export. Designation data summary: %s",
+            (
+                sqlite_state_store.get_designation_summary()
+                if sqlite_state_store is not None
+                else {}
+            ),
+        )  # Warn with the DB totals
+    progress_tracker.set_stage_total(
+        NSN_STAGE, len(nsn_list)
+    )  # Set the Stage 4 total now
+    progress_tracker.set_stage_total(
+        DESIGNATION_STAGE, len(designation_entries)
+    )  # Set the Stage 5 total now
+
+    def run_nsn_stage() -> list[str]:  # Stage 4 body
+        return export_all_nsn_reports(
+            settings, nsn_list
+        )  # Export the report of every NSN until the whole list is done
+
+    def run_designation_stage() -> list[str]:  # Stage 5 body
+        failed_designations = export_all_designation_reports(
+            settings, designation_entries
+        )  # Export the report of every designation
+        designation_prefix = (
+            sanitize_filename_segment(DESIGNATION_REPORT_LABEL) + "_"
+        )  # File name prefix of Stage 5
+        application_logger.info(
+            "Designation files on disk: %d .xlsx and %d .pdf.",
+            len(list(settings.output_directory.glob(f"{designation_prefix}*.xlsx"))),
+            len(list(settings.output_directory.glob(f"{designation_prefix}*.pdf"))),
+        )  # Show the result on disk
+        return failed_designations  # Return the failures
+
+    failed_nsn_list = run_guarded_stage(
+        settings, NSN_STAGE, run_nsn_stage
+    )  # Stage 4 first: every NSN, until the whole list is done
+    failed_designation_list = run_guarded_stage(
+        settings, DESIGNATION_STAGE, run_designation_stage
+    )  # Then Stage 5: every designation
+    return failed_nsn_list, failed_designation_list  # Both failure lists
+
+
 def run_export_workflow(
     settings: AutomationSettings,
-) -> int:  # Orchestrate Stages 1, 2, and 3 end to end
-    """Run Published QPL, Supplier QPL, and CAGE report exports; return the number of failed items."""  # Function docstring
+) -> int:  # Orchestrate all five stages end to end
+    """Run every stage in order; return the number of failed items."""  # Function docstring
     progress_tracker.set_workflow_state("RUNNING")  # Set the workflow status to RUNNING
     workflow_finished_normally = (
         False  # Track clean completion for the final status banner
     )
     total_failed_items = 0  # Total failed items across stages
-    try:  # Run all three stages sequentially, with the configured workers inside Stages 2 and 3
+    try:  # Run all stages
+        progress_tracker.begin_stage(PUBLISHED_STAGE)  # Announce Stage 1
         extracted_qpl_numbers = run_published_qpl_stage(
             settings
         )  # Stage 1: Published QPL (DB, then local, then server)
-        progress_tracker.publish_progress()  # Log the one-line progress report
+        progress_tracker.end_stage(PUBLISHED_STAGE)  # Close Stage 1
         progress_tracker.set_stage_total(
             SUPPLIER_STAGE, len(extracted_qpl_numbers)
         )  # Set the Stage 2 total
         application_logger.info(
             "Using %d distinct QPL numbers.", len(extracted_qpl_numbers)
         )  # Log the QPL count
-
+        progress_tracker.begin_stage(SUPPLIER_STAGE)  # Announce Stage 2
         failed_qpl_list = export_all_supplier_qpl_reports(
             settings, extracted_qpl_numbers
         )  # Stage 2: Suppliers by QPL Number
-        index_all_xlsx_files_to_sqlite(
-            settings
-        )  # Index the newly downloaded Stage 2 .xlsx files into SQLite
-        progress_tracker.publish_progress()  # Log the one-line progress report
-
+        index_all_xlsx_files_to_sqlite(settings)  # Index the Stage 2 .xlsx files
+        progress_tracker.end_stage(SUPPLIER_STAGE)  # Close Stage 2
         collected_cage_codes = collect_cage_codes_for_qpls(
             extracted_qpl_numbers, settings
         )  # DB first per QPL, else the local supplier file
@@ -6718,63 +7432,27 @@ def run_export_workflow(
         application_logger.info(
             "Collected %d distinct CAGE codes.", len(collected_cage_codes)
         )  # Log the distinct CAGE count
-
         progress_tracker.set_stage_total(
             CAGE_STAGE, len(collected_cage_codes)
         )  # Set the Stage 3 total
+        progress_tracker.begin_stage(CAGE_STAGE)  # Announce Stage 3
         failed_cage_list = export_all_cage_code_reports(
             settings, collected_cage_codes
         )  # Stage 3: CAGE code reports
-        index_all_xlsx_files_to_sqlite(
-            settings
-        )  # Index the newly downloaded Stage 3 .xlsx files into SQLite
+        index_all_xlsx_files_to_sqlite(settings)  # Index the Stage 3 .xlsx files
         extract_designations_and_nsns(
             settings
-        )  # Parse the new CAGE reports into designation/NSN records and refresh the NSN list
-
-        nsn_list = (
-            sqlite_state_store.get_all_nsn_numbers()
-            if sqlite_state_store is not None
-            else []
-        )  # Stage 4 input: the NSN list in SQLite
-        if not nsn_list:  # Nothing to export
-            application_logger.warning(
-                "The NSN list in SQLite is empty; Stage 4 has nothing to export."
-            )  # Warn
-        progress_tracker.set_stage_total(
-            NSN_STAGE, len(nsn_list)
-        )  # Set the Stage 4 total
-        failed_nsn_list = export_all_nsn_reports(
-            settings, nsn_list
-        )  # Stage 4: Government Designation by NSN
-        index_all_xlsx_files_to_sqlite(
+        )  # Parse the new CAGE reports into designation/NSN records and refresh both lists
+        progress_tracker.end_stage(CAGE_STAGE)  # Close Stage 3
+        failed_nsn_list, failed_designation_list = run_nsn_and_designation_stages(
             settings
-        )  # Index the newly downloaded Stage 4 .xlsx files into SQLite
-
-        designation_entries = (
-            sqlite_state_store.get_all_government_designations()
-            if sqlite_state_store is not None
-            else []
-        )  # Stage 5 input
-        if not designation_entries:  # Nothing to export
-            application_logger.warning(
-                "The government designation list in SQLite is empty; Stage 5 has nothing to export."
-            )  # Warn
-        progress_tracker.set_stage_total(
-            DESIGNATION_STAGE, len(designation_entries)
-        )  # Set the Stage 5 total
-        failed_designation_list = export_all_designation_reports(
-            settings, designation_entries
-        )  # Stage 5: Manufacturers by Govt Designation
-        index_all_xlsx_files_to_sqlite(
-            settings
-        )  # Index the newly downloaded Stage 5 .xlsx files into SQLite
+        )  # Stage 4, then Stage 5
         total_failed_items = (
             len(failed_qpl_list)
             + len(failed_cage_list)
             + len(failed_nsn_list)
             + len(failed_designation_list)
-        )  # Sum the failures of Stages 2, 3, 4, and 5
+        )  # Sum the failures
         workflow_finished_normally = True  # Mark the clean completion
         return total_failed_items  # Return the total failed item count
     except FatalAutomationError:  # Propagate fatal errors directly
@@ -6801,6 +7479,7 @@ def run_export_workflow(
                 "FINISHED" if workflow_finished_normally else "STOPPED"
             )  # Set the final state
         progress_tracker.publish_progress()  # Log the final one-line progress report
+        progress_tracker.log_final_summary()  # Log one line per stage
         progress_tracker.log_failed_item_summary()  # Log which items failed, once at the end
         if sqlite_state_store is not None:  # Record the final run outcome in SQLite
             sqlite_state_store.finish_run(
