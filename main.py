@@ -69,6 +69,7 @@ from typing import Any, NamedTuple  # Import the Any and NamedTuple type helpers
 from urllib.parse import parse_qs, urlparse  # Import URL and query string parsers
 import urllib.error  # Import URL error classes for HTTP probes
 import urllib.request  # Import URL request utilities for connectivity checks
+import zlib  # Import zlib for the error raised by damaged compressed data
 from zipfile import (
     BadZipFile,
     is_zipfile,
@@ -190,27 +191,22 @@ FILE_LOAD_TIMEOUT_SECONDS = (
 )
 FILE_LOAD_MAX_ATTEMPTS = 3  # Maximum attempts when reading or validating local files
 
-DISK_FULL_ERRNOS = (
-    {  # Set of operating system error numbers that mean the disk or quota is exhausted
-        error_number  # Include each resolved error number
-        for error_number in (
-            getattr(os, "ENOSPC", None),
-            getattr(os, "EDQUOT", None),
-        )  # Look both numbers up safely
-        if error_number is not None  # Skip numbers the platform does not define
-    }
-)  # End of the DISK_FULL_ERRNOS set
+DISK_FULL_ERRNOS = {
+    error_number
+    for error_number in (getattr(os, "ENOSPC", None), getattr(os, "EDQUOT", None))
+    if error_number is not None
+}  # Set of operating system error numbers that mean the disk or quota is exhausted; Include each resolved error number; Look both numbers up safely; Skip numbers the platform does not define
 INTERNET_PROBE_TARGETS = (
     ("1.1.1.1", 443),
     ("8.8.8.8", 443),
     ("9.9.9.9", 443),
 )  # Public TLS endpoints for raw internet checks
 PROBE_USER_AGENT = "Mozilla/5.0 (compatible; QPLExporterConnectivityProbe/1.0)"  # User-Agent sent on reachability probes
-CONNECTIVITY_DESCRIPTIONS = {  # Human-readable descriptions for each connectivity problem
-    "internet_down": "the local internet connection is down",  # Description when public TCP probes fail
-    "dns_down": "DNS lookups are failing",  # Description when host name resolution fails
-    "site_down": "the internet works but the DLA website is not responding",  # Description when the DLA server is unreachable
-}  # End of the CONNECTIVITY_DESCRIPTIONS mapping
+CONNECTIVITY_DESCRIPTIONS = {
+    "internet_down": "the local internet connection is down",
+    "dns_down": "DNS lookups are failing",
+    "site_down": "the internet works but the DLA website is not responding",
+}  # Human-readable descriptions for each connectivity problem; Description when public TCP probes fail; Description when host name resolution fails; Description when the DLA server is unreachable
 
 ASYNC_POSTBACK_IDLE_SCRIPT = """() => { // JavaScript returning true when the ASP.NET PageRequestManager is idle
     try { // Guard against pages without ASP.NET AJAX loaded
@@ -220,10 +216,10 @@ ASYNC_POSTBACK_IDLE_SCRIPT = """() => { // JavaScript returning true when the AS
     } // End of try/catch block
 }"""  # End of ASYNC_POSTBACK_IDLE_SCRIPT
 
-OPTION_DETAILS_SCRIPT = (  # JavaScript extracting index, value, and trimmed label from every <select> option
-    "(element) => Array.from(element.options).map((option, option_index) => "  # Map over the options collection
-    "({index: option_index, value: option.value, label: option.text.trim()}))"  # Build one plain object per option
-)  # End of OPTION_DETAILS_SCRIPT
+OPTION_DETAILS_SCRIPT = (
+    "(element) => Array.from(element.options).map((option, option_index) => "
+    "({index: option_index, value: option.value, label: option.text.trim()}))"
+)  # JavaScript extracting index, value, and trimmed label from every <select> option; Map over the options collection; Build one plain object per option
 
 EXPORT_REQUEST_URL_PATTERN = re.compile(
     r"Reserved\.ReportViewerWebControl\.axd", re.IGNORECASE
@@ -312,17 +308,19 @@ class LocalStorageError(
     """Raised when writing or moving an output file fails."""  # Class docstring
 
 
-FILE_ERRORS = (  # Exception types caught while reading and validating local files
-    ReportAutomationError,  # Custom automation or validation failure
-    OSError,  # File system input/output or permission failure
-    BadZipFile,  # Corrupt .xlsx ZIP archive
-    InvalidFileException,  # Unsupported or corrupt file reported by openpyxl
-    KeyError,  # Missing archive member or worksheet key
-    ValueError,  # Corrupt XML or numeric value inside a workbook
-    TypeError,  # Unexpected cell or structure type in a workbook
-    AttributeError,  # Missing attribute on a malformed workbook object
-    SyntaxError,  # Malformed XML syntax inside a workbook
-)  # End of the FILE_ERRORS tuple
+FILE_ERRORS = (
+    ReportAutomationError,
+    OSError,
+    BadZipFile,
+    InvalidFileException,
+    KeyError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    SyntaxError,
+    EOFError,
+    zlib.error,
+)  # Exception types caught while reading and validating local files; Custom automation or validation failure; File system input/output or permission failure; Corrupt .xlsx ZIP archive; Unsupported or corrupt file reported by openpyxl; Missing archive member or worksheet key; Corrupt XML or numeric value inside a workbook; Unexpected cell or structure type in a workbook; Missing attribute on a malformed workbook object; Malformed XML syntax inside a workbook; Truncated archive member inside a workbook; Damaged compressed data inside a workbook
 
 abort_event = threading.Event()  # Global thread-safe event telling all workers to stop
 first_fatal_error: BaseException | None = (
@@ -332,6 +330,7 @@ fatal_error_lock = threading.Lock()  # Lock protecting first_fatal_error
 network_recovery_lock = (
     threading.Lock()
 )  # Lock serializing network outage polling across workers
+last_outage_recovered_at = 0.0  # Monotonic time at which the latest real outage ended
 
 
 def synchronized(
@@ -467,24 +466,6 @@ def build_export_base_name(
     return base_name  # Return the final safe base name
 
 
-def contains_token_run(
-    candidate_tokens: list[str], wanted_tokens: list[str]
-) -> bool:  # Check for a contiguous token run
-    """Return True if wanted_tokens appears as a contiguous run inside candidate_tokens."""  # Function docstring
-    if not wanted_tokens or len(wanted_tokens) > len(
-        candidate_tokens
-    ):  # Reject empty or too-long targets
-        return False  # The run cannot be contained
-    window_length = len(wanted_tokens)  # Length of the sliding comparison window
-    return any(  # Return True if any slice equals the wanted tokens
-        candidate_tokens[start_index : start_index + window_length]
-        == wanted_tokens  # Compare one contiguous slice
-        for start_index in range(
-            len(candidate_tokens) - window_length + 1
-        )  # Slide the window over all start positions
-    )  # End of the any() check
-
-
 def is_cage_report_stem_match(
     file_stem: str, target_cage_code: str, qpl_option_label: str
 ) -> bool:  # Match a file to one CAGE and QPL
@@ -508,22 +489,36 @@ def is_cage_report_stem_match(
     cage_token = sanitize_filename_segment(
         target_cage_code
     ).upper()  # Normalize the target CAGE code token
-    qpl_tokens = [  # Tokenize the sanitized QPL option label
+    qpl_tokens = [
         token
         for token in sanitize_filename_segment(qpl_option_label).upper().split("_")
-        if token  # Keep non-empty tokens
-    ]  # End of the qpl_tokens list
+        if token
+    ]  # Tokenize the sanitized QPL option label; Keep non-empty tokens
     if (
         qpl_tokens and qpl_tokens[0] == "QPL"
     ):  # Strip a leading 'QPL' prefix from the dropdown label
         qpl_tokens = qpl_tokens[1:]  # Keep only the identifier tokens
-    if (
-        not cage_token or not qpl_tokens or cage_token not in stem_tokens
-    ):  # Require both the CAGE token and QPL tokens
-        return False  # Required tokens are missing
-    return contains_token_run(
-        stem_tokens, qpl_tokens
-    )  # Confirm the QPL tokens appear contiguously in the stem
+    if not cage_token or not qpl_tokens:  # Both values are needed to identify a file
+        return False  # Nothing to match against
+    for token_index, stem_token in enumerate(
+        stem_tokens
+    ):  # Look for the CAGE code inside the file name
+        if stem_token != cage_token:  # This token is not the CAGE code
+            continue  # Try the next token
+        tail_tokens = stem_tokens[
+            token_index + 1 :
+        ]  # Everything after the CAGE code names the QPL
+        if tail_tokens[:1] == ["QPL"]:  # Ignore an optional leading 'QPL' token
+            tail_tokens = tail_tokens[1:]  # Keep only the identifier tokens
+        if (
+            tail_tokens == qpl_tokens
+        ):  # Exact match, so QPL 5000 no longer matches QPL 5000-1
+            return True  # This is the file for this CAGE code and QPL
+        if tail_tokens[:-1] == qpl_tokens and re.fullmatch(
+            r"\d{8}", tail_tokens[-1]
+        ):  # Allow a trailing YYYYMMDD stamp
+            return True  # Same report with a date stamp
+    return False  # No exact match found
 
 
 # ------------------------------------------------------------------------------
@@ -539,17 +534,13 @@ class ExportFormat:  # Represents a ReportViewer export format (.xlsx or .pdf)
     file_signature: bytes  # Expected leading magic bytes of a valid file
 
 
-EXPORT_FORMATS = (  # Every format downloaded for every report
-    ExportFormat(
-        "Excel", "EXCELOPENXML", ".xlsx", b"PK"
-    ),  # Excel OOXML format (ZIP header 'PK')
-    ExportFormat("PDF", "PDF", ".pdf", b"%PDF"),  # Adobe PDF format (header '%PDF')
-)  # End of the EXPORT_FORMATS tuple
+EXPORT_FORMATS = (
+    ExportFormat("Excel", "EXCELOPENXML", ".xlsx", b"PK"),
+    ExportFormat("PDF", "PDF", ".pdf", b"%PDF"),
+)  # Every format downloaded for every report; Excel OOXML format (ZIP header 'PK'); Adobe PDF format (header '%PDF')
 EXCEL_EXPORT_FORMAT = EXPORT_FORMATS[0]  # Convenience reference to the Excel format
 PDF_EXPORT_FORMAT = EXPORT_FORMATS[1]  # Convenience reference to the PDF format
-REQUIRED_FORMATS_TO_SKIP_SERVER = (
-    EXCEL_EXPORT_FORMAT,
-)  # A valid Excel file already holds the data (add the PDF format to also require PDFs)
+REQUIRED_FORMATS_TO_SKIP_SERVER = EXPORT_FORMATS  # Excel AND PDF must both be valid, so a failed PDF is never counted as done
 
 
 # ------------------------------------------------------------------------------
@@ -841,10 +832,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
     def start_run(self) -> int:  # Record the start of a new workflow execution
         """Insert a new workflow_runs record and return its run_id."""  # Method docstring
         with self.database_connection:  # Commit the transaction automatically
-            cursor = self.database_connection.execute(  # Insert the RUNNING row
-                "INSERT INTO workflow_runs (started_at, final_state) VALUES (?, 'RUNNING')",  # SQL insert statement
-                (self.get_current_timestamp_text(),),  # Bind the current timestamp
-            )  # End of execute
+            cursor = self.database_connection.execute(
+                "INSERT INTO workflow_runs (started_at, final_state) VALUES (?, 'RUNNING')",
+                (self.get_current_timestamp_text(),),
+            )  # Insert the RUNNING row; SQL insert statement; Bind the current timestamp
         self.current_run_id = int(
             cursor.lastrowid or 0
         )  # Capture the auto-incremented run id
@@ -864,15 +855,15 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             return  # Exit early
         try:  # The audit row must never crash the run
             with self.database_connection:  # Commit the update transaction
-                self.database_connection.execute(  # Update ended_at, final_state, and failed_items_count
-                    "UPDATE workflow_runs SET ended_at = ?, final_state = ?, failed_items_count = ? WHERE run_id = ?",  # SQL update
+                self.database_connection.execute(
+                    "UPDATE workflow_runs SET ended_at = ?, final_state = ?, failed_items_count = ? WHERE run_id = ?",
                     (
                         self.get_current_timestamp_text(),
                         final_state,
                         failed_items_count,
                         self.current_run_id,
-                    ),  # Bind parameters
-                )  # End of execute
+                    ),
+                )  # Update ended_at, final_state, and failed_items_count; SQL update; Bind parameters
             application_logger.debug(
                 "DB write workflow_runs: run %d finished as %s with %d failed item(s).",
                 self.current_run_id,
@@ -911,13 +902,13 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     error_message = excluded.error_message,
                     updated_at = excluded.updated_at
                 """,  # End of the upsert SQL
-                (
-                    stage_name,
-                    item_label,
-                    item_status,
-                    attempt_count,
-                    error_message,
-                    self.get_current_timestamp_text(),
+                (  # Start of the SQL parameter values
+                    stage_name,  # Workflow stage name
+                    item_label,  # Item identifier
+                    item_status,  # Current item status
+                    attempt_count,  # Number of attempts used
+                    error_message,  # Error text, empty on success
+                    self.get_current_timestamp_text(),  # Time of this write
                 ),  # Bind values
             )  # End of execute
 
@@ -949,15 +940,15 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     run_id, stage_name, item_label, attempt_number, outcome, duration_seconds, error_message, recorded_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,  # End of the insert SQL
-                (
-                    self.current_run_id,
-                    stage_name,
-                    item_label,
-                    attempt_number,
-                    outcome,
-                    round(duration_seconds, 3),
-                    error_message,
-                    self.get_current_timestamp_text(),
+                (  # Start of the SQL parameter values
+                    self.current_run_id,  # Id of the active run
+                    stage_name,  # Workflow stage name
+                    item_label,  # Item identifier
+                    attempt_number,  # Attempt sequence number
+                    outcome,  # Attempt result
+                    round(duration_seconds, 3),  # Duration rounded to milliseconds
+                    error_message,  # Error text, empty on success
+                    self.get_current_timestamp_text(),  # Time of this write
                 ),  # Bind values
             )  # End of execute
 
@@ -995,13 +986,13 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     error_message = excluded.error_message,
                     updated_at = excluded.updated_at
                 """,  # End of the upsert SQL
-                (
-                    str(file_path.resolve()),
-                    format_label,
-                    file_status,
-                    file_size_bytes,
-                    error_message,
-                    self.get_current_timestamp_text(),
+                (  # Start of the SQL parameter values
+                    str(file_path.resolve()),  # Absolute file path (key)
+                    format_label,  # Excel or PDF
+                    file_status,  # valid, failed, or missing
+                    file_size_bytes,  # Size on disk in bytes
+                    error_message,  # Error text, empty on success
+                    self.get_current_timestamp_text(),  # Time of this write
                 ),  # Bind values
             )  # End of execute
 
@@ -1016,10 +1007,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             stat_result = file_path.stat()  # Read file metadata
         except OSError:  # The file does not exist or cannot be read
             return False  # Not valid
-        database_row = self.database_connection.execute(  # Query exported_files by canonical path
-            "SELECT file_status, file_size_bytes FROM exported_files WHERE file_path = ?",  # SQL select
-            (str(file_path.resolve()),),  # Bind the resolved path
-        ).fetchone()  # Fetch the matching record
+        database_row = self.database_connection.execute(
+            "SELECT file_status, file_size_bytes FROM exported_files WHERE file_path = ?",
+            (str(file_path.resolve()),),
+        ).fetchone()  # Query exported_files by canonical path; SQL select; Bind the resolved path; Fetch the matching record
         if database_row is None:  # Not recorded yet
             application_logger.debug(
                 "DB miss exported_files: %s is not recorded.", file_path.name
@@ -1051,17 +1042,17 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             self.database_connection.execute(
                 "DELETE FROM cage_qpl_options WHERE cage_code = ?", (cage_code,)
             )  # Drop stale options
-            self.database_connection.executemany(  # Insert every dropdown label in one batch
-                "INSERT OR REPLACE INTO cage_qpl_options (cage_code, qpl_label, updated_at) VALUES (?, ?, ?)",  # SQL insert
+            self.database_connection.executemany(
+                "INSERT OR REPLACE INTO cage_qpl_options (cage_code, qpl_label, updated_at) VALUES (?, ?, ?)",
                 [
                     (cage_code, str(label), current_timestamp_text)
                     for label in qpl_labels
-                ],  # One tuple per label
-            )  # End of the batch insert
-            self.database_connection.execute(  # Remember the dropdown was read, even if it had no QPLs
-                "INSERT OR REPLACE INTO cage_lookup_status (cage_code, option_count, updated_at) VALUES (?, ?, ?)",  # SQL upsert
-                (cage_code, len(qpl_labels), current_timestamp_text),  # Bind values
-            )  # End of the status upsert
+                ],
+            )  # Insert every dropdown label in one batch; SQL insert; One tuple per label
+            self.database_connection.execute(
+                "INSERT OR REPLACE INTO cage_lookup_status (cage_code, option_count, updated_at) VALUES (?, ?, ?)",
+                (cage_code, len(qpl_labels), current_timestamp_text),
+            )  # Remember the dropdown was read, even if it had no QPLs; SQL upsert; Bind values
         application_logger.debug(
             "DB write cage_qpl_options: CAGE %s has %d QPL option(s).",
             cage_code,
@@ -1075,10 +1066,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         """Return cached QPL labels for cage_code ([] if it has none), or None if never looked up."""  # Method docstring
         if self._closed:  # A closed database cannot answer
             return None  # Cache miss
-        label_rows = self.database_connection.execute(  # Read cached labels in insertion order
+        label_rows = self.database_connection.execute(
             "SELECT qpl_label FROM cage_qpl_options WHERE cage_code = ? ORDER BY rowid",
-            (cage_code,),  # SQL select
-        ).fetchall()  # Fetch all rows
+            (cage_code,),
+        ).fetchall()  # Read cached labels in insertion order; SQL select; Fetch all rows
         if label_rows:  # Labels are cached
             application_logger.debug(
                 "DB hit cage_qpl_options: CAGE %s has %d label(s).",
@@ -1088,10 +1079,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             return [
                 str(label_row["qpl_label"]) for label_row in label_rows
             ]  # Return the cached labels
-        status_row = self.database_connection.execute(  # Check whether the dropdown was already read and found empty
+        status_row = self.database_connection.execute(
             "SELECT option_count FROM cage_lookup_status WHERE cage_code = ?",
-            (cage_code,),  # SQL select
-        ).fetchone()  # Fetch the status row
+            (cage_code,),
+        ).fetchone()  # Check whether the dropdown was already read and found empty; SQL select; Fetch the status row
         if status_row is None:  # This CAGE code was never looked up on the server
             application_logger.debug(
                 "DB miss cage_qpl_options: CAGE %s never looked up.", cage_code
@@ -1171,15 +1162,19 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     source_file_path, qpl_number, file_size_bytes, file_mtime, updated_at
                 ) VALUES (?, ?, ?, ?, ?)
                 """,  # End of the insert SQL
-                [
-                    (
-                        resolved_path_text,
-                        str(qpl_number),
-                        int(stat_result.st_size),
-                        float(stat_result.st_mtime),
-                        current_timestamp_text,
-                    )
-                    for qpl_number in qpl_numbers
+                [  # Start of the list of row tuples
+                    (  # Start of the SQL parameter values
+                        resolved_path_text,  # Absolute workbook path
+                        str(qpl_number),  # QPL number as text
+                        int(
+                            stat_result.st_size
+                        ),  # Workbook size used to detect changes
+                        float(
+                            stat_result.st_mtime
+                        ),  # Modification time used to detect changes
+                        current_timestamp_text,  # Time of this write
+                    )  # End of one row tuple
+                    for qpl_number in qpl_numbers  # One row per QPL number
                 ],  # One tuple per QPL number
             )  # End of the batch insert
         application_logger.debug(
@@ -1222,20 +1217,22 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     file_mtime = excluded.file_mtime,
                     updated_at = excluded.updated_at
                 """,  # End of the upsert SQL
-                (
-                    resolved_path_text,
-                    " | ".join(sheet_names_list),
-                    extracted_text_summary,
-                    int(stat_result.st_size),
-                    float(stat_result.st_mtime),
-                    current_timestamp_text,
+                (  # Start of the SQL parameter values
+                    resolved_path_text,  # Absolute workbook path
+                    " | ".join(sheet_names_list),  # Sheet names joined into one string
+                    extracted_text_summary,  # Searchable text summary
+                    int(stat_result.st_size),  # Workbook size used to detect changes
+                    float(
+                        stat_result.st_mtime
+                    ),  # Modification time used to detect changes
+                    current_timestamp_text,  # Time of this write
                 ),  # Bind values
             )  # End of the summary upsert
             self.database_connection.execute(
                 "DELETE FROM xlsx_rows WHERE file_path = ?", (resolved_path_text,)
             )  # Drop old rows
-            self.database_connection.executemany(  # Insert every row of every worksheet in one batch
-                "INSERT INTO xlsx_rows (file_path, sheet_index, sheet_name, row_number, row_json) VALUES (?, ?, ?, ?, ?)",  # SQL insert
+            self.database_connection.executemany(
+                "INSERT INTO xlsx_rows (file_path, sheet_index, sheet_name, row_number, row_json) VALUES (?, ?, ?, ?, ?)",
                 [
                     (
                         resolved_path_text,
@@ -1246,12 +1243,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     )
                     for sheet_index, (sheet_name, rows_of_sheet) in enumerate(
                         sheet_rows
-                    )  # Worksheets in order
-                    for row_number, row_values in enumerate(
-                        rows_of_sheet, start=1
-                    )  # Rows in order
-                ],  # End of the parameter list
-            )  # End of the batch insert
+                    )
+                    for row_number, row_values in enumerate(rows_of_sheet, start=1)
+                ],
+            )  # Insert every row of every worksheet in one batch; SQL insert; Worksheets in order; Rows in order
             self.database_connection.execute(  # Mark the file as fully stored for its current size and modification time
                 """
                 INSERT INTO xlsx_row_index (file_path, sheet_count, row_count, file_size_bytes, file_mtime, updated_at)
@@ -1263,13 +1258,15 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     file_mtime = excluded.file_mtime,
                     updated_at = excluded.updated_at
                 """,  # End of the upsert SQL
-                (
-                    resolved_path_text,
-                    len(sheet_rows),
-                    total_row_count,
-                    int(stat_result.st_size),
-                    float(stat_result.st_mtime),
-                    current_timestamp_text,
+                (  # Start of the SQL parameter values
+                    resolved_path_text,  # Absolute workbook path
+                    len(sheet_rows),  # Number of worksheets
+                    total_row_count,  # Number of rows across all sheets
+                    int(stat_result.st_size),  # Workbook size used to detect changes
+                    float(
+                        stat_result.st_mtime
+                    ),  # Modification time used to detect changes
+                    current_timestamp_text,  # Time of this write
                 ),  # Bind values
             )  # End of the row index upsert
         application_logger.debug(
@@ -1289,10 +1286,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             stat_result = xlsx_file_path.stat()  # Read size and modification time
         except OSError:  # The file is missing
             return False  # Not indexed
-        index_row = self.database_connection.execute(  # Query the row index by resolved path
+        index_row = self.database_connection.execute(
             "SELECT file_size_bytes, file_mtime FROM xlsx_row_index WHERE file_path = ?",
-            (str(xlsx_file_path.resolve()),),  # SQL select
-        ).fetchone()  # Fetch the row
+            (str(xlsx_file_path.resolve()),),
+        ).fetchone()  # Query the row index by resolved path; SQL select; Fetch the row
         if index_row is None:  # Not found
             return False  # Not indexed
         return (
@@ -1313,16 +1310,16 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         resolved_path_text = str(
             xlsx_file_path.resolve()
         )  # Canonical path used as the DB key
-        index_row = self.database_connection.execute(  # Read the worksheet count recorded at indexing time
+        index_row = self.database_connection.execute(
             "SELECT sheet_count FROM xlsx_row_index WHERE file_path = ?",
-            (resolved_path_text,),  # SQL select
-        ).fetchone()  # Fetch the index row
+            (resolved_path_text,),
+        ).fetchone()  # Read the worksheet count recorded at indexing time; SQL select; Fetch the index row
         if index_row is None:  # The index record vanished
             return None  # Cache miss
-        stored_rows = self.database_connection.execute(  # Read all stored rows in worksheet and row order
-            "SELECT sheet_index, row_json FROM xlsx_rows WHERE file_path = ? ORDER BY sheet_index, row_number",  # SQL select
-            (resolved_path_text,),  # Bind the resolved path
-        ).fetchall()  # Fetch all rows
+        stored_rows = self.database_connection.execute(
+            "SELECT sheet_index, row_json FROM xlsx_rows WHERE file_path = ? ORDER BY sheet_index, row_number",
+            (resolved_path_text,),
+        ).fetchall()  # Read all stored rows in worksheet and row order; SQL select; Bind the resolved path; Fetch all rows
         worksheets: list[list[tuple[str, ...]]] = [
             [] for _ in range(int(index_row["sheet_count"]))
         ]  # One list per worksheet
@@ -1346,10 +1343,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             xlsx_file_path
         ):  # Need an open DB and a matching index
             return None  # Cache miss
-        stored_rows = self.database_connection.execute(  # Read all stored rows in worksheet and row order
-            "SELECT sheet_index, sheet_name, row_json FROM xlsx_rows WHERE file_path = ? ORDER BY sheet_index, row_number",  # SQL select
-            (str(xlsx_file_path.resolve()),),  # Bind the resolved path
-        ).fetchall()  # Fetch all rows
+        stored_rows = self.database_connection.execute(
+            "SELECT sheet_index, sheet_name, row_json FROM xlsx_rows WHERE file_path = ? ORDER BY sheet_index, row_number",
+            (str(xlsx_file_path.resolve()),),
+        ).fetchall()  # Read all stored rows in worksheet and row order; SQL select; Bind the resolved path; Fetch all rows
         worksheets_by_position: dict[int, tuple[str, list[tuple[str, ...]]]] = (
             {}
         )  # Worksheet position -> (name, rows)
@@ -1379,11 +1376,9 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         token_index: dict[str, list[Path]] = {}  # Result map from stem token to paths
         if self._closed:  # A closed database cannot answer
             return token_index  # Nothing to index
-        for (
-            database_row
-        ) in self.database_connection.execute(  # One pass over every valid file record
-            "SELECT file_path FROM exported_files WHERE file_status = 'valid'"  # SQL select
-        ):  # Iterate rows lazily
+        for database_row in self.database_connection.execute(
+            "SELECT file_path FROM exported_files WHERE file_status = 'valid'"
+        ):  # One pass over every valid file record; SQL select; Iterate rows lazily
             candidate_path = Path(
                 str(database_row["file_path"])
             )  # Convert the stored text to a Path
@@ -1412,13 +1407,13 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             self.database_connection.execute(
                 "DELETE FROM qpl_numbers"
             )  # Drop the previous list so removed QPLs disappear
-            self.database_connection.executemany(  # Insert every QPL number in one batch
-                "INSERT OR REPLACE INTO qpl_numbers (qpl_number, source_file_path, updated_at) VALUES (?, ?, ?)",  # SQL insert
+            self.database_connection.executemany(
+                "INSERT OR REPLACE INTO qpl_numbers (qpl_number, source_file_path, updated_at) VALUES (?, ?, ?)",
                 [
                     (qpl_number, str(source_file_path), current_timestamp_text)
                     for qpl_number in qpl_numbers
-                ],  # One tuple per QPL number
-            )  # End of the batch insert
+                ],
+            )  # Insert every QPL number in one batch; SQL insert; One tuple per QPL number
         application_logger.debug(
             "DB write qpl_numbers: %d QPL number(s) from %s.",
             len(qpl_numbers),
@@ -1454,14 +1449,12 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             self.database_connection.execute(
                 "DELETE FROM qpl_cage_links WHERE qpl_number = ?", (qpl_number,)
             )  # Drop stale links
-            self.database_connection.executemany(  # Insert every distinct CAGE code
-                "INSERT OR IGNORE INTO cage_codes (cage_code, updated_at) VALUES (?, ?)",  # SQL insert
-                [
-                    (cage_code, current_timestamp_text) for cage_code in cage_codes
-                ],  # One tuple per CAGE code
-            )  # End of the CAGE insert
-            self.database_connection.executemany(  # Insert every QPL-to-CAGE link
-                "INSERT OR REPLACE INTO qpl_cage_links (qpl_number, cage_code, source_file_path, updated_at) VALUES (?, ?, ?, ?)",  # SQL insert
+            self.database_connection.executemany(
+                "INSERT OR IGNORE INTO cage_codes (cage_code, updated_at) VALUES (?, ?)",
+                [(cage_code, current_timestamp_text) for cage_code in cage_codes],
+            )  # Insert every distinct CAGE code; SQL insert; One tuple per CAGE code
+            self.database_connection.executemany(
+                "INSERT OR REPLACE INTO qpl_cage_links (qpl_number, cage_code, source_file_path, updated_at) VALUES (?, ?, ?, ?)",
                 [
                     (
                         qpl_number,
@@ -1470,17 +1463,17 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                         current_timestamp_text,
                     )
                     for cage_code in cage_codes
-                ],  # One tuple per link
-            )  # End of the link insert
-            self.database_connection.execute(  # Remember this supplier report was parsed, even with no CAGE codes
-                "INSERT OR REPLACE INTO qpl_supplier_status (qpl_number, source_file_path, cage_count, updated_at) VALUES (?, ?, ?, ?)",  # SQL upsert
+                ],
+            )  # Insert every QPL-to-CAGE link; SQL insert; One tuple per link
+            self.database_connection.execute(
+                "INSERT OR REPLACE INTO qpl_supplier_status (qpl_number, source_file_path, cage_count, updated_at) VALUES (?, ?, ?, ?)",
                 (
                     qpl_number,
                     str(source_file_path),
                     len(cage_codes),
                     current_timestamp_text,
-                ),  # Bind values
-            )  # End of the status upsert
+                ),
+            )  # Remember this supplier report was parsed, even with no CAGE codes; SQL upsert; Bind values
         application_logger.debug(
             "DB write qpl_cage_links: QPL %s has %d CAGE code(s) (from %s).",
             qpl_number,
@@ -1495,20 +1488,20 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         """Return the stored CAGE codes for qpl_number ([] if parsed with none), or None if never parsed."""  # Method docstring
         if self._closed:  # A closed database cannot answer
             return None  # Cache miss
-        status_row = self.database_connection.execute(  # Check whether this supplier report was parsed
+        status_row = self.database_connection.execute(
             "SELECT cage_count FROM qpl_supplier_status WHERE qpl_number = ?",
-            (qpl_number,),  # SQL select
-        ).fetchone()  # Fetch the status row
+            (qpl_number,),
+        ).fetchone()  # Check whether this supplier report was parsed; SQL select; Fetch the status row
         if status_row is None:  # Never parsed
             application_logger.debug(
                 "DB miss qpl_cage_links: no supplier data stored for QPL %s.",
                 qpl_number,
             )  # Log the miss
             return None  # Cache miss
-        link_rows = self.database_connection.execute(  # Read the linked CAGE codes
+        link_rows = self.database_connection.execute(
             "SELECT cage_code FROM qpl_cage_links WHERE qpl_number = ? ORDER BY rowid",
-            (qpl_number,),  # SQL select
-        ).fetchall()  # Fetch all rows
+            (qpl_number,),
+        ).fetchall()  # Read the linked CAGE codes; SQL select; Fetch all rows
         application_logger.debug(
             "DB hit qpl_cage_links: QPL %s has %d CAGE code(s).",
             qpl_number,
@@ -1517,19 +1510,6 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         return [
             str(link_row["cage_code"]) for link_row in link_rows
         ]  # Return a plain list of CAGE codes
-
-    @synchronized("state_lock")  # Synchronize the supplier status lookup
-    def is_supplier_parsed(
-        self, qpl_number: str
-    ) -> bool:  # Check whether a supplier report was parsed into the DB
-        """Return True when qpl_number has a qpl_supplier_status record."""  # Method docstring
-        if self._closed:  # A closed database cannot answer
-            return False  # Not parsed
-        status_row = self.database_connection.execute(  # Look up the status row
-            "SELECT 1 FROM qpl_supplier_status WHERE qpl_number = ?",
-            (qpl_number,),  # SQL select
-        ).fetchone()  # Fetch the row
-        return status_row is not None  # True when a record exists
 
     @synchronized("state_lock")  # Synchronize the data source log write
     def record_data_source(
@@ -1543,8 +1523,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             return  # Exit early
         try:  # This is an audit log only, so a database problem must not stop a worker
             with self.database_connection:  # Commit the insert
-                self.database_connection.execute(  # Insert one log row
-                    "INSERT INTO data_source_log (run_id, stage_name, item_label, data_source, detail, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",  # SQL insert
+                self.database_connection.execute(
+                    "INSERT INTO data_source_log (run_id, stage_name, item_label, data_source, detail, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         self.current_run_id,
                         stage_name,
@@ -1552,8 +1532,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                         data_source,
                         detail,
                         self.get_current_timestamp_text(),
-                    ),  # Bind values
-                )  # End of the insert
+                    ),
+                )  # Insert one log row; SQL insert; Bind values
         except sqlite3.Error as source_log_error:  # Log and continue
             application_logger.error(
                 "Could not write data_source_log: %s", source_log_error
@@ -1569,9 +1549,13 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         ):  # The heartbeat stopped, so the holder died
             return False  # Stale
         if (
-            host_name == socket.gethostname()
-            and sys.platform != "win32"
-            and process_id != os.getpid()
+            host_name == socket.gethostname() and process_id == os.getpid()
+        ):  # Our own PID, but we hold no lock yet
+            return (
+                False  # Left by a dead run whose PID was reused (common in containers)
+            )
+        if (
+            host_name == socket.gethostname() and sys.platform != "win32"
         ):  # Same machine: ask the OS
             try:  # Signal 0 only checks existence
                 os.kill(process_id, 0)  # Raises when the process is gone
@@ -1594,10 +1578,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             "BEGIN IMMEDIATE"
         )  # Take SQLite's write lock so check-and-set is atomic across processes
         try:  # Roll back on any failure
-            existing_row = connection.execute(  # Look for the current lock row
+            existing_row = connection.execute(
                 "SELECT process_id, host_name, locked_at, heartbeat_epoch FROM run_lock WHERE lock_name = ?",
-                (lock_name,),  # SQL select
-            ).fetchone()  # Fetch the row
+                (lock_name,),
+            ).fetchone()  # Look for the current lock row; SQL select; Fetch the row
             if existing_row is not None:  # Someone locked before
                 holder_description = f"pid {existing_row['process_id']} on {existing_row['host_name']}, locked at {existing_row['locked_at']}"  # Human-readable holder
                 if self.is_lock_holder_alive(
@@ -1612,16 +1596,16 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     "Stale run_lock row replaced: %s never released it (killed or crashed).",
                     holder_description,
                 )  # Report the takeover
-            connection.execute(  # Write the locked row
-                "INSERT OR REPLACE INTO run_lock (lock_name, process_id, host_name, locked_at, heartbeat_epoch) VALUES (?, ?, ?, ?, ?)",  # SQL upsert
+            connection.execute(
+                "INSERT OR REPLACE INTO run_lock (lock_name, process_id, host_name, locked_at, heartbeat_epoch) VALUES (?, ?, ?, ?, ?)",
                 (
                     lock_name,
                     os.getpid(),
                     socket.gethostname(),
                     self.get_current_timestamp_text(),
                     time.time(),
-                ),  # Bind values
-            )  # End of the upsert
+                ),
+            )  # Write the locked row; SQL upsert; Bind values
             connection.commit()  # Publish the lock to other processes
         except BaseException:  # Includes PreflightError and Ctrl+C
             connection.rollback()  # Leave the database unchanged
@@ -1630,12 +1614,12 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         self.lock_stop_event = (
             threading.Event()
         )  # Event that stops the heartbeat thread
-        self.lock_heartbeat_thread = threading.Thread(  # Daemon thread refreshing the lock row while the run lives
+        self.lock_heartbeat_thread = threading.Thread(
             target=self._run_lock_heartbeat_loop,
             args=(lock_name, self.lock_stop_event),
             name="db-lock-heartbeat",
             daemon=True,
-        )  # End of the Thread
+        )  # Daemon thread refreshing the lock row while the run lives
         self.lock_heartbeat_thread.start()  # Start refreshing
         application_logger.debug(
             "DB write run_lock: LOCKED %s by pid %d.", lock_name, os.getpid()
@@ -1663,21 +1647,21 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         if self._closed:  # Nothing to do when closed
             return  # Exit early
         with self.database_connection:  # Commit atomically
-            cursor = self.database_connection.execute(  # Refresh only our own row
-                "UPDATE run_lock SET heartbeat_epoch = ? WHERE lock_name = ? AND process_id = ?",  # SQL update
-                (time.time(), lock_name, os.getpid()),  # Bind values
-            )  # End of the update
+            cursor = self.database_connection.execute(
+                "UPDATE run_lock SET heartbeat_epoch = ? WHERE lock_name = ? AND process_id = ?",
+                (time.time(), lock_name, os.getpid()),
+            )  # Refresh only our own row; SQL update; Bind values
             if cursor.rowcount == 0:  # The row vanished (database replaced)
-                self.database_connection.execute(  # Recreate it unless somebody else now owns the lock
-                    "INSERT OR IGNORE INTO run_lock (lock_name, process_id, host_name, locked_at, heartbeat_epoch) VALUES (?, ?, ?, ?, ?)",  # SQL insert
+                self.database_connection.execute(
+                    "INSERT OR IGNORE INTO run_lock (lock_name, process_id, host_name, locked_at, heartbeat_epoch) VALUES (?, ?, ?, ?, ?)",
                     (
                         lock_name,
                         os.getpid(),
                         socket.gethostname(),
                         self.get_current_timestamp_text(),
                         time.time(),
-                    ),  # Bind values
-                )  # End of the insert
+                    ),
+                )  # Recreate it unless somebody else now owns the lock; SQL insert; Bind values
         application_logger.debug(
             "DB write run_lock: heartbeat refreshed for %s.", lock_name
         )  # Log the heartbeat
@@ -1704,10 +1688,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             return  # Exit early
         try:  # Removal problems must not mask the real outcome of the run
             with self.database_connection:  # Commit atomically
-                self.database_connection.execute(  # Delete only our own row
+                self.database_connection.execute(
                     "DELETE FROM run_lock WHERE lock_name = ? AND process_id = ?",
-                    (lock_name, os.getpid()),  # SQL delete
-                )  # End of the delete
+                    (lock_name, os.getpid()),
+                )  # Delete only our own row; SQL delete
             application_logger.debug(
                 "DB write run_lock: UNLOCKED %s (row removed).", lock_name
             )  # Log the removal
@@ -1723,10 +1707,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
         """Return True when designation_file_status matches the file's current size and modification time."""  # Method docstring
         if self._closed:  # A closed database cannot answer
             return False  # Not parsed
-        status_row = self.database_connection.execute(  # Look up the file's status row
-            "SELECT file_size_bytes, file_mtime FROM designation_file_status WHERE source_file_path = ?",  # SQL select
-            (str(xlsx_file_path.resolve()),),  # Bind the resolved path
-        ).fetchone()  # Fetch the row
+        status_row = self.database_connection.execute(
+            "SELECT file_size_bytes, file_mtime FROM designation_file_status WHERE source_file_path = ?",
+            (str(xlsx_file_path.resolve()),),
+        ).fetchone()  # Look up the file's status row; SQL select; Bind the resolved path; Fetch the row
         if status_row is None:  # Never parsed
             return False  # Parse it
         try:  # The file may have disappeared
@@ -1771,8 +1755,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     entry.designation
                 )  # Duplicate key for the designation
                 nsn_key = normalize_nsn_key(entry.nsn)  # Duplicate key for the NSN
-                self.database_connection.execute(  # Insert the pair once; the first-seen original text is kept
-                    "INSERT OR IGNORE INTO designation_nsn_records (designation_key, nsn_key, government_designation, nsn, first_seen_file, updated_at) VALUES (?, ?, ?, ?, ?, ?)",  # SQL insert
+                self.database_connection.execute(
+                    "INSERT OR IGNORE INTO designation_nsn_records (designation_key, nsn_key, government_designation, nsn, first_seen_file, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         designation_key,
                         nsn_key,
@@ -1780,10 +1764,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                         entry.nsn,
                         resolved_path_text,
                         current_timestamp_text,
-                    ),  # Bind values
-                )  # End of the record insert
-                self.database_connection.execute(  # Record where this occurrence came from
-                    "INSERT OR IGNORE INTO designation_nsn_sources (designation_key, nsn_key, cage_code, qpl_label, source_file_path, sheet_name, row_number, designation_cell_original, nsn_cell_original) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",  # SQL insert
+                    ),
+                )  # Insert the pair once; the first-seen original text is kept; SQL insert; Bind values
+                self.database_connection.execute(
+                    "INSERT OR IGNORE INTO designation_nsn_sources (designation_key, nsn_key, cage_code, qpl_label, source_file_path, sheet_name, row_number, designation_cell_original, nsn_cell_original) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         designation_key,
                         nsn_key,
@@ -1794,13 +1778,13 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                         entry.row_number,
                         entry.designation_cell,
                         entry.nsn_cell,
-                    ),  # Bind values
-                )  # End of the source insert
-            self.database_connection.execute(  # Remove pairs no file supports any more
-                "DELETE FROM designation_nsn_records WHERE NOT EXISTS (SELECT 1 FROM designation_nsn_sources source_row WHERE source_row.designation_key = designation_nsn_records.designation_key AND source_row.nsn_key = designation_nsn_records.nsn_key)"  # SQL delete
-            )  # End of the orphan cleanup
-            self.database_connection.execute(  # Mark the file as parsed for its current size and modification time
-                "INSERT OR REPLACE INTO designation_file_status (source_file_path, file_size_bytes, file_mtime, status, record_count, detail, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",  # SQL upsert
+                    ),
+                )  # Record where this occurrence came from; SQL insert; Bind values
+            self.database_connection.execute(
+                "DELETE FROM designation_nsn_records WHERE NOT EXISTS (SELECT 1 FROM designation_nsn_sources source_row WHERE source_row.designation_key = designation_nsn_records.designation_key AND source_row.nsn_key = designation_nsn_records.nsn_key)"
+            )  # Remove pairs no file supports any more; SQL delete
+            self.database_connection.execute(
+                "INSERT OR REPLACE INTO designation_file_status (source_file_path, file_size_bytes, file_mtime, status, record_count, detail, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     resolved_path_text,
                     int(stat_result.st_size),
@@ -1809,8 +1793,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                     len(file_entries),
                     status_detail,
                     current_timestamp_text,
-                ),  # Bind values
-            )  # End of the status upsert
+                ),
+            )  # Mark the file as parsed for its current size and modification time; SQL upsert; Bind values
         application_logger.debug(
             "DB write designation_nsn: %s -> %s (%d entries).",
             xlsx_file_path.name,
@@ -1830,21 +1814,21 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                 "pairs": 0,
                 "files_by_status": {},
             }  # Empty summary
-        totals_row = self.database_connection.execute(  # Count distinct values in one query
-            "SELECT COUNT(DISTINCT designation_key) AS designations, COUNT(DISTINCT CASE WHEN nsn_key <> '' THEN nsn_key END) AS nsns, COUNT(*) AS pairs FROM designation_nsn_records"  # SQL select
-        ).fetchone()  # Fetch the totals
-        status_rows = self.database_connection.execute(  # Count files per parse status
-            "SELECT status, COUNT(*) AS file_count FROM designation_file_status GROUP BY status ORDER BY status"  # SQL select
-        ).fetchall()  # Fetch the rows
-        return {  # Assemble the summary
-            "designations": int(totals_row["designations"]),  # Distinct designations
-            "nsns": int(totals_row["nsns"]),  # Distinct NSNs
-            "pairs": int(totals_row["pairs"]),  # Distinct designation and NSN pairs
+        totals_row = self.database_connection.execute(
+            "SELECT COUNT(DISTINCT designation_key) AS designations, COUNT(DISTINCT CASE WHEN nsn_key <> '' THEN nsn_key END) AS nsns, COUNT(*) AS pairs FROM designation_nsn_records"
+        ).fetchone()  # Count distinct values in one query; SQL select; Fetch the totals
+        status_rows = self.database_connection.execute(
+            "SELECT status, COUNT(*) AS file_count FROM designation_file_status GROUP BY status ORDER BY status"
+        ).fetchall()  # Count files per parse status; SQL select; Fetch the rows
+        return {
+            "designations": int(totals_row["designations"]),
+            "nsns": int(totals_row["nsns"]),
+            "pairs": int(totals_row["pairs"]),
             "files_by_status": {
                 str(status_row["status"]): int(status_row["file_count"])
                 for status_row in status_rows
-            },  # Files per status
-        }  # End of the summary
+            },
+        }  # Assemble the summary; Distinct designations; Distinct NSNs; Distinct designation and NSN pairs; Files per status
 
     @synchronized("state_lock")  # Synchronize the NSN list rebuild
     def rebuild_nsn_list(
@@ -1877,8 +1861,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             self.database_connection.execute(
                 "DELETE FROM nsn_numbers"
             )  # Drop the previous list so removed NSNs disappear
-            self.database_connection.executemany(  # Insert every NSN in one batch
-                "INSERT OR REPLACE INTO nsn_numbers (nsn_key, nsn, first_seen_file, updated_at) VALUES (?, ?, ?, ?)",  # SQL insert
+            self.database_connection.executemany(
+                "INSERT OR REPLACE INTO nsn_numbers (nsn_key, nsn, first_seen_file, updated_at) VALUES (?, ?, ?, ?)",
                 [
                     (
                         str(valid_row["nsn_key"]),
@@ -1887,8 +1871,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                         current_timestamp_text,
                     )
                     for valid_row in valid_rows
-                ],  # One tuple per NSN
-            )  # End of the batch insert
+                ],
+            )  # Insert every NSN in one batch; SQL insert; One tuple per NSN
         application_logger.debug(
             "DB write nsn_numbers: %d NSN(s) stored.", len(valid_rows)
         )  # Log the write
@@ -1969,8 +1953,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             self.database_connection.execute(
                 "DELETE FROM government_designations"
             )  # Drop the previous list so removed designations disappear
-            self.database_connection.executemany(  # Insert every designation in one batch
-                "INSERT OR REPLACE INTO government_designations (designation_key, designation, file_token, first_seen_file, updated_at) VALUES (?, ?, ?, ?, ?)",  # SQL insert
+            self.database_connection.executemany(
+                "INSERT OR REPLACE INTO government_designations (designation_key, designation, file_token, first_seen_file, updated_at) VALUES (?, ?, ?, ?, ?)",
                 [
                     (
                         key_text,
@@ -1980,8 +1964,8 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
                         current_timestamp_text,
                     )
                     for key_text, designation_text, file_token, first_seen_file in stored_rows
-                ],  # One tuple per designation
-            )  # End of the batch insert
+                ],
+            )  # Insert every designation in one batch; SQL insert; One tuple per designation
         application_logger.debug(
             "DB write government_designations: %d designation(s) stored.",
             len(stored_rows),
@@ -2021,10 +2005,10 @@ class SqliteStateStore:  # Thread-safe repository holding all workflow state, ca
             qpl_option_label
         ):  # Reject blank identifiers
             return False  # Invalid inputs
-        candidate_rows = self.database_connection.execute(  # Query valid files containing the CAGE code
-            "SELECT file_path FROM exported_files WHERE file_status = 'valid' AND UPPER(file_path) LIKE ?",  # SQL select
-            (f"%{clean_cage_token}%",),  # Wildcard filter on the CAGE token
-        ).fetchall()  # Fetch candidate rows
+        candidate_rows = self.database_connection.execute(
+            "SELECT file_path FROM exported_files WHERE file_status = 'valid' AND UPPER(file_path) LIKE ?",
+            (f"%{clean_cage_token}%",),
+        ).fetchall()  # Query valid files containing the CAGE code; SQL select; Wildcard filter on the CAGE token; Fetch candidate rows
         found_extensions: set[str] = set()  # Matched file extensions (.xlsx, .pdf)
         for candidate_row in candidate_rows:  # Visit candidate file paths
             candidate_path = Path(
@@ -2472,54 +2456,51 @@ class AutomationSettings:  # Central configuration object passed through the wor
 
 def build_automation_settings() -> AutomationSettings:  # Construct the default settings
     """Return the script-defined settings."""  # Function docstring
-    return AutomationSettings(  # Instantiate the immutable settings
-        home_page_url="https://qpldocs.dla.mil/",  # DLA QPL portal URL
-        published_report_option_value="ReportPublishedQDS.rdlc",  # Option value of the Published QPL report
-        supplier_report_option_value="ReportManufacturersByQpl.rdlc",  # Option value of the Suppliers by QPL report
-        qpl_header_pattern=r"QPL\s*(number|no\.?|num|#)?\s*:?",  # Header regex of the QPL column
-        cage_report_option_value="ReportMfgPartsByCageCode.rdlc",  # Option value of the CAGE report
-        nsn_report_option_label=NSN_REPORT_LABEL,  # Visible dropdown text of the NSN report (its internal value is not needed)
-        designation_report_option_label=DESIGNATION_REPORT_LABEL,  # Visible dropdown text of the designation report
-        cage_label_pattern=r"(CAGE|Cage)\s*code\s*:?",  # Cell label regex of the CAGE code
-        record_count_label_pattern=r"Total\s+Record\s+Count\s*:?",  # Cell label regex of the record count
-        cage_code_pattern=r"[A-Z0-9]{5}",  # 5-character alphanumeric CAGE format
-        max_qpl_choices_per_cage_code=200,  # Maximum QPL options per CAGE code
-        output_directory=Path(__file__).resolve().parent
-        / "downloads",  # Downloads folder next to the script
-        date_stamp="",  # Empty date stamp for deterministic resume file names
-        navigation_timeout_milliseconds=30_000,  # 30 second navigation timeout
-        element_timeout_milliseconds=30_000,  # 30 second element visibility timeout
-        report_render_timeout_milliseconds=30_000,  # 30 second ReportViewer render timeout
-        export_timeout_milliseconds=30_000,  # 30 second export download timeout
-        export_menu_attempts=3,  # 3 attempts to open the Export menu
-        export_menu_attempt_timeout_milliseconds=5_000,  # 5 second wait per Export menu click
-        headless=RUN_CHROME_HEADLESS,  # Headless setting (edit RUN_CHROME_HEADLESS at the top of the file)
-        browser_launch_timeout_milliseconds=30_000,  # 30 second Chromium launch timeout
-        proxy_server="",  # No proxy by default
-        connectivity_probe_timeout_seconds=15,  # 15 second connectivity probe timeout
-        max_item_attempts=3,  # Up to 3 attempts per item
-        retry_backoff_base_seconds=2.0,  # 2 second initial retry backoff
-        retry_backoff_cap_seconds=10.0,  # 10 second maximum retry backoff
-        max_item_seconds=90,  # 90 second cap per QPL item
-        cage_code_max_seconds=1800,  # 30 minute cap per CAGE code (may span several QPLs)
-        delay_between_items_min_seconds=0.5,  # 0.5 second minimum pause between items
-        delay_between_items_max_seconds=2.0,  # 2 second maximum pause between items
-        outage_poll_initial_seconds=15,  # 15 second initial outage poll interval
-        outage_poll_cap_seconds=300,  # 5 minute maximum outage poll interval
-        max_outage_wait_seconds=6 * 3600,  # 6 hour maximum outage wait
-        outage_recovery_confirmations=2,  # 2 consecutive healthy checks required
-        min_free_disk_megabytes=500,  # Require at least 500 MB of free space
-        console_log_level="DEBUG",  # Everything is logged to the console at DEBUG level
-        progress_report_interval_seconds=10,  # One progress line every 10 seconds
-        check_pdf_end_marker=True,  # Verify the %%EOF marker of PDFs
-        file_load_timeout_seconds=FILE_LOAD_TIMEOUT_SECONDS,  # Local file load timeout
-        file_load_max_attempts=FILE_LOAD_MAX_ATTEMPTS,  # Local file load attempts
-        file_load_retry_delay_seconds=2.0,  # 2 second retry delay for local file input/output
-        max_concurrent_workers=max(
-            1, min(MAX_CONCURRENT_WORKERS, 10)
-        ),  # Parallel browsers (edit MAX_CONCURRENT_WORKERS at the top)
-        worker_start_stagger_seconds=0.5,  # 0.5 second stagger between worker launches
-    )  # End of the settings instance
+    return AutomationSettings(
+        home_page_url="https://qpldocs.dla.mil/",
+        published_report_option_value="ReportPublishedQDS.rdlc",
+        supplier_report_option_value="ReportManufacturersByQpl.rdlc",
+        qpl_header_pattern=r"QPL\s*(number|no\.?|num|#)?\s*:?",
+        cage_report_option_value="ReportMfgPartsByCageCode.rdlc",
+        nsn_report_option_label=NSN_REPORT_LABEL,
+        designation_report_option_label=DESIGNATION_REPORT_LABEL,
+        cage_label_pattern=r"(CAGE|Cage)\s*code\s*:?",
+        record_count_label_pattern=r"Total\s+Record\s+Count\s*:?",
+        cage_code_pattern=r"[A-Z0-9]{5}",
+        max_qpl_choices_per_cage_code=200,
+        output_directory=Path(__file__).resolve().parent / "downloads",
+        date_stamp="",
+        navigation_timeout_milliseconds=30_000,
+        element_timeout_milliseconds=30_000,
+        report_render_timeout_milliseconds=30_000,
+        export_timeout_milliseconds=30_000,
+        export_menu_attempts=3,
+        export_menu_attempt_timeout_milliseconds=5_000,
+        headless=RUN_CHROME_HEADLESS,
+        browser_launch_timeout_milliseconds=30_000,
+        proxy_server="",
+        connectivity_probe_timeout_seconds=15,
+        max_item_attempts=3,
+        retry_backoff_base_seconds=2.0,
+        retry_backoff_cap_seconds=10.0,
+        max_item_seconds=90,
+        cage_code_max_seconds=1800,
+        delay_between_items_min_seconds=0.5,
+        delay_between_items_max_seconds=2.0,
+        outage_poll_initial_seconds=15,
+        outage_poll_cap_seconds=300,
+        max_outage_wait_seconds=6 * 3600,
+        outage_recovery_confirmations=2,
+        min_free_disk_megabytes=500,
+        console_log_level="DEBUG",
+        progress_report_interval_seconds=10,
+        check_pdf_end_marker=True,
+        file_load_timeout_seconds=FILE_LOAD_TIMEOUT_SECONDS,
+        file_load_max_attempts=FILE_LOAD_MAX_ATTEMPTS,
+        file_load_retry_delay_seconds=2.0,
+        max_concurrent_workers=max(1, min(MAX_CONCURRENT_WORKERS, 10)),
+        worker_start_stagger_seconds=0.5,
+    )  # Instantiate the immutable settings; DLA QPL portal URL; Option value of the Published QPL report; Option value of the Suppliers by QPL report; Header regex of the QPL column; Option value of the CAGE report; Visible dropdown text of the NSN report (its internal value is not needed); Visible dropdown text of the designation report; Cell label regex of the CAGE code; Cell label regex of the record count; 5-character alphanumeric CAGE format; Maximum QPL options per CAGE code; Downloads folder next to the script; Empty date stamp for deterministic resume file names; 30 second navigation timeout; 30 second element visibility timeout; 30 second ReportViewer render timeout; 30 second export download timeout; 3 attempts to open the Export menu; 5 second wait per Export menu click; Headless setting (edit RUN_CHROME_HEADLESS at the top of the file); 30 second Chromium launch timeout; No proxy by default; 15 second connectivity probe timeout; Up to 3 attempts per item; 2 second initial retry backoff; 10 second maximum retry backoff; 90 second cap per QPL item; 30 minute cap per CAGE code (may span several QPLs); 0.5 second minimum pause between items; 2 second maximum pause between items; 15 second initial outage poll interval; 5 minute maximum outage poll interval; 6 hour maximum outage wait; 2 consecutive healthy checks required; Require at least 500 MB of free space; Everything is logged to the console at DEBUG level; One progress line every 10 seconds; Verify the %%EOF marker of PDFs; Local file load timeout; Local file load attempts; 2 second retry delay for local file input/output; Parallel browsers (edit MAX_CONCURRENT_WORKERS at the top); 0.5 second stagger between worker launches
 
 
 def configure_console_logging(
@@ -2787,15 +2768,15 @@ def are_all_formats_saved(
     required_formats: tuple[ExportFormat, ...] = EXPORT_FORMATS,
 ) -> bool:  # Check the DB and disk for the given formats
     """Return True when every required format of file_base_name is valid (DB first, then local disk parse)."""  # Function docstring
-    return all(  # Require every format to pass validation
+    return all(
         find_export_file_problem(
             build_export_file_path(settings, file_base_name, export_format),
             export_format,
             settings,
         )
         is None
-        for export_format in required_formats  # Check each required format
-    )  # End of the all() check
+        for export_format in required_formats
+    )  # Require every format to pass validation; Check each required format
 
 
 def are_all_formats_recorded_in_db(
@@ -2806,12 +2787,12 @@ def are_all_formats_recorded_in_db(
     """Return True when the DB alone confirms every required format for file_base_name (no parsing, no browser)."""  # Function docstring
     if sqlite_state_store is None:  # Without a DB nothing can be confirmed
         return False  # Treat as not recorded
-    return all(  # Require every format to be recorded valid with a matching size
+    return all(
         sqlite_state_store.is_file_recorded_valid_in_db(
             build_export_file_path(settings, file_base_name, export_format)
         )
-        for export_format in required_formats  # Check each required format
-    )  # End of the all() check
+        for export_format in required_formats
+    )  # Require every format to be recorded valid with a matching size; Check each required format
 
 
 def are_cage_exports_complete_in_index(
@@ -2827,13 +2808,13 @@ def are_cage_exports_complete_in_index(
         if candidate_path.exists()
     ]  # Valid files on disk
     for qpl_label in qpl_labels:  # Check each QPL option of this CAGE code
-        found_extensions = {  # Extensions found for this exact CAGE code and QPL
+        found_extensions = {
             candidate_path.suffix.lower()
             for candidate_path in candidate_paths
             if is_cage_report_stem_match(
                 candidate_path.stem, target_cage_code, qpl_label
             )
-        }  # End of the extension set
+        }  # Extensions found for this exact CAGE code and QPL
         if not all(
             export_format.file_extension in found_extensions
             for export_format in REQUIRED_FORMATS_TO_SKIP_SERVER
@@ -2850,18 +2831,14 @@ def register_local_exports_in_db(
         sqlite_state_store is None or not settings.output_directory.exists()
     ):  # Need both the DB and the output folder
         return 0  # Nothing to register
-    unrecorded_files: list[tuple[Path, ExportFormat]] = (
-        [  # Local files the DB cannot yet confirm
-            (file_path, export_format)
-            for export_format in EXPORT_FORMATS  # Excel and PDF formats
-            for file_path in sorted(
-                settings.output_directory.glob(f"*{export_format.file_extension}")
-            )  # Local files of this format
-            if not sqlite_state_store.is_file_recorded_valid_in_db(
-                file_path
-            )  # Skip files already recorded valid
-        ]
-    )  # End of unrecorded_files
+    unrecorded_files: list[tuple[Path, ExportFormat]] = [
+        (file_path, export_format)
+        for export_format in EXPORT_FORMATS
+        for file_path in sorted(
+            settings.output_directory.glob(f"*{export_format.file_extension}")
+        )
+        if not sqlite_state_store.is_file_recorded_valid_in_db(file_path)
+    ]  # Local files the DB cannot yet confirm; Excel and PDF formats; Local files of this format; Skip files already recorded valid
     if not unrecorded_files:  # Everything local is already known to the DB
         application_logger.debug(
             "All local export files are already recorded in SQLite."
@@ -3314,8 +3291,8 @@ def extract_designations_and_nsns(
         )  # Prefer what the report itself says
         designation_row_count = len(
             {
-                entry.row_number
-                for _sheet_name, entry in file_entries
+                (sheet_name, entry.row_number)
+                for sheet_name, entry in file_entries
                 if entry.designation_cell
             }
         )  # Rows with a designation
@@ -3925,12 +3902,12 @@ def is_report_viewer_export_url(
         request_url
     ):  # Require the Reserved.ReportViewerWebControl.axd path
         return False  # Not a ReportViewer handler URL
-    lowercased_query_map = {  # Parse the query string keys case-insensitively
+    lowercased_query_map = {
         parameter_key.lower(): parameter_values
         for parameter_key, parameter_values in parse_qs(
             urlparse(request_url).query
         ).items()
-    }  # End of the query map
+    }  # Parse the query string keys case-insensitively
     operation_type_values = [
         value.lower() for value in lowercased_query_map.get("optype", [])
     ]  # Extract the OpType values
@@ -4124,39 +4101,42 @@ def launch_chromium_session(
     if not settings.headless:  # Window flags only matter when a window exists
         chromium_launch_arguments.extend(
             [
-                "--start-minimized",  # Ask Chromium to open its window minimized
-                "--disable-backgrounding-occluded-windows",  # Keep a covered or minimized window running at full speed
-                "--disable-renderer-backgrounding",  # Keep renderer processes at normal priority
-                "--disable-background-timer-throttling",  # Keep timers firing in a minimized window
+                "--start-minimized",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
             ]
-        )  # End of the window flags
+        )  # Ask Chromium to open its window minimized; Keep a covered or minimized window running at full speed; Keep renderer processes at normal priority; Keep timers firing in a minimized window
     chromium_launch_arguments.extend(
         [
-            "--disable-gpu",  # No GPU process
-            "--disable-extensions",  # No extension processes
-            "--disable-background-networking",  # No background update or telemetry traffic
-            "--disable-component-update",  # No component updater
-            "--disable-sync",  # No account sync
-            "--disable-default-apps",  # No default apps
-            "--no-first-run",  # Skip first-run work
-            "--mute-audio",  # No audio pipeline
-            "--renderer-process-limit=1",  # Share one renderer process
-            "--disable-features=Translate,MediaRouter,OptimizationHints",  # Turn off unused features
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--no-first-run",
+            "--mute-audio",
+            "--renderer-process-limit=1",
+            "--disable-features=Translate,MediaRouter,OptimizationHints",
         ]
-    )  # End of the memory flags
+    )  # No GPU process; No extension processes; No background update or telemetry traffic; No component updater; No account sync; No default apps; Skip first-run work; No audio pipeline; Share one renderer process; Turn off unused features
     if (
         hasattr(os, "geteuid") and os.geteuid() == 0
     ):  # Add --no-sandbox when running as root on Linux
         chromium_launch_arguments.append("--no-sandbox")  # Append the sandbox flag
-    chromium_launch_options: dict[str, Any] = (
-        {  # Keyword arguments for chromium.launch()
-            "headless": settings.headless,  # Headless mode flag
-            "timeout": settings.browser_launch_timeout_milliseconds,  # Launch timeout
-            "args": chromium_launch_arguments,  # Command line flags
-        }
-    )  # End of the launch options
+    chromium_launch_options: dict[str, Any] = {
+        "headless": settings.headless,
+        "timeout": settings.browser_launch_timeout_milliseconds,
+        "args": chromium_launch_arguments,
+    }  # Keyword arguments for chromium.launch(); Headless mode flag; Launch timeout; Command line flags
     if settings.proxy_server:  # Configure the proxy when provided
-        parsed_proxy = urlparse(settings.proxy_server)  # Parse the proxy URL components
+        proxy_url = (
+            settings.proxy_server
+            if "://" in settings.proxy_server
+            else f"http://{settings.proxy_server}"
+        )  # Accept plain host:port
+        parsed_proxy = urlparse(proxy_url)  # Parse the proxy URL components
         proxy_configuration: dict[str, str] = {
             "server": f"{parsed_proxy.scheme or 'http'}://{parsed_proxy.hostname}:{parsed_proxy.port or 80}"
         }  # Playwright proxy dictionary
@@ -4455,7 +4435,8 @@ def wait_for_network_recovery_unlocked(
 def wait_for_network_recovery(
     settings: AutomationSettings,
 ) -> float:  # Coordinate outage waiting across worker threads
-    """Serialize outage waits so one worker polls while the others wait; return seconds this caller was blocked."""  # Function docstring
+    """Serialize outage waits so one worker polls while the others wait; return seconds lost to a real outage."""  # Function docstring
+    global last_outage_recovered_at  # Shared by all workers, written only while holding the lock
     wait_started_at = time.monotonic()  # Record when the caller entered the wait
     lock_was_free = network_recovery_lock.acquire(
         blocking=False
@@ -4466,12 +4447,14 @@ def wait_for_network_recovery(
         waited_seconds = wait_for_network_recovery_unlocked(
             settings
         )  # Poll or confirm the healthy state
+        if waited_seconds > 0:  # A real outage happened and has ended
+            last_outage_recovered_at = time.monotonic()  # Tell blocked workers about it
     finally:  # Always release the lock
         network_recovery_lock.release()  # Release network_recovery_lock
-    if (
-        waited_seconds > 0 or not lock_was_free
-    ):  # Report the total time the caller was delayed
-        return time.monotonic() - wait_started_at  # Elapsed wait duration
+    if waited_seconds > 0 or (
+        not lock_was_free and last_outage_recovered_at >= wait_started_at
+    ):  # Waiting on another worker's healthy check is not an outage
+        return time.monotonic() - wait_started_at  # Elapsed outage duration
     return 0.0  # No outage occurred
 
 
@@ -4799,7 +4782,11 @@ def execute_with_recovery(
             float(settings.max_item_seconds), 90.0
         )  # Default cap
 
-    while attempt_counter < settings.max_item_attempts:  # Loop up to max_item_attempts
+    allowed_attempts = (
+        settings.max_item_attempts
+    )  # Grows when an outage spoils an attempt
+
+    while attempt_counter < allowed_attempts:  # Loop up to max_item_attempts
         elapsed_item_seconds = time.monotonic() - item_start_time  # Elapsed item time
         if (
             attempt_counter > 0 and elapsed_item_seconds >= item_time_cap_seconds
@@ -4817,7 +4804,7 @@ def execute_with_recovery(
             "%s: attempt %d/%d started.",
             operation_description,
             attempt_counter,
-            settings.max_item_attempts,
+            allowed_attempts,
         )  # Log
         try:  # Execute a single attempt
             browser_session.ensure_browser_healthy()  # Verify the browser is alive
@@ -4853,7 +4840,7 @@ def execute_with_recovery(
                 "%s failed (attempt %d/%d): %s",
                 operation_description,
                 attempt_counter,
-                settings.max_item_attempts,
+                allowed_attempts,
                 retryable_error,
             )  # Log the retryable failure
             if isinstance(
@@ -4868,13 +4855,16 @@ def execute_with_recovery(
                 settings
             )  # Pause when the internet or the site is down
             if waited_outage_seconds > 0:  # An outage occurred and recovered
+                allowed_attempts = min(
+                    allowed_attempts + 1, 2 * settings.max_item_attempts
+                )  # Refund the lost attempt, with a ceiling
                 item_start_time += waited_outage_seconds  # Exclude the outage from the item time budget
                 replace_frozen_browser_tab(
                     browser_session, settings
                 )  # Open a fresh tab after the outage
                 continue  # Retry immediately after recovery
             if (
-                attempt_counter < settings.max_item_attempts
+                attempt_counter < allowed_attempts
             ):  # Prepare the backoff before the next retry
                 remaining_budget_seconds = item_time_cap_seconds - (
                     time.monotonic() - item_start_time
@@ -6166,12 +6156,9 @@ def export_all_supplier_qpl_reports(
         qpl_base_name = build_export_base_name(
             SUPPLIER_REPORT_LABEL, settings.date_stamp, qpl_number_value
         )  # Deterministic base name
-        supplier_data_in_db = (
-            sqlite_state_store is not None
-            and sqlite_state_store.is_supplier_parsed(qpl_number_value)
-        ) or are_all_formats_recorded_in_db(
+        supplier_data_in_db = are_all_formats_recorded_in_db(
             settings, qpl_base_name, REQUIRED_FORMATS_TO_SKIP_SERVER
-        )  # Parsed data or a recorded valid Excel
+        )  # Parsed rows alone do not prove that both files were saved
         if not supplier_data_in_db:  # Not known to the DB
             pending_qpl_numbers.append(
                 qpl_number_value
@@ -6182,7 +6169,7 @@ def export_all_supplier_qpl_reports(
                 SUPPLIER_STAGE,
                 qpl_number_value,
                 "db",
-                "supplier data or valid Excel already in SQLite",
+                "valid Excel and PDF already in SQLite",
             )  # Source = DB
         progress_tracker.finish_stage_item(
             SUPPLIER_STAGE, "skipped", item_label=qpl_number_value
@@ -6317,7 +6304,7 @@ def export_all_nsn_reports(
             continue  # Next NSN
         if sqlite_state_store is not None:  # Record the data source for this NSN
             sqlite_state_store.record_data_source(
-                NSN_STAGE, nsn_value, "db", "valid Excel already in SQLite"
+                NSN_STAGE, nsn_value, "db", "valid Excel and PDF already in SQLite"
             )  # Source = DB
         progress_tracker.finish_stage_item(
             NSN_STAGE, "skipped", item_label=nsn_value
@@ -6390,7 +6377,7 @@ def export_all_designation_reports(
                 DESIGNATION_STAGE,
                 designation_value,
                 "db",
-                "valid Excel already in SQLite",
+                "valid Excel and PDF already in SQLite",
             )  # Source = DB
         progress_tracker.finish_stage_item(
             DESIGNATION_STAGE, "skipped", item_label=designation_value
@@ -6600,10 +6587,9 @@ def run_published_qpl_stage(
             PUBLISHED_STAGE, "skipped", item_label=PUBLISHED_REPORT_LABEL
         )  # Mark Stage 1 skipped
         return stored_qpl_numbers  # Nothing else to do
-    if (
-        find_export_file_problem(published_excel_path, EXCEL_EXPORT_FORMAT, settings)
-        is None
-    ):  # Step 2: a valid local Excel exists
+    if are_all_formats_saved(
+        settings, published_base_name, REQUIRED_FORMATS_TO_SKIP_SERVER
+    ):  # Step 2: valid local Excel and PDF exist
         if sqlite_state_store is not None:  # Record the data source
             sqlite_state_store.record_data_source(
                 PUBLISHED_STAGE,
